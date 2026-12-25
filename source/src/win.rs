@@ -202,11 +202,7 @@ pub fn run() {
             hwnd: 0,
             dict_dir: dir.clone(),
         };
-        app.engine.load_user_model(
-            &dir.join("user_uni.txt"),
-            &dir.join("user_bi.txt"),
-            &dir.join("user_gate.txt"),
-        );
+        app.engine.load_user_model(&dir.join("user.db"));
 
         let class_name: Vec<u16> = "PinyinIME_Cand\0".encode_utf16().collect();
         let mut wc: WNDCLASSW = std::mem::zeroed();
@@ -273,11 +269,7 @@ pub fn run() {
 
         let guard = APP.lock().unwrap();
         if let Some(app) = guard.as_ref() {
-            app.engine.save_user_model(
-                &app.dict_dir.join("user_uni.txt"),
-                &app.dict_dir.join("user_bi.txt"),
-                &app.dict_dir.join("user_gate.txt"),
-            );
+            app.engine.save_user_model(&app.dict_dir.join("user.db"));
         }
     }
 }
@@ -417,11 +409,7 @@ unsafe extern "system" fn wnd_proc(
                 let mut guard = APP.lock().unwrap();
                 if let Some(app) = guard.as_mut() {
                     if app.state.commits_since_save > 0 {
-                        app.engine.save_user_model(
-                            &app.dict_dir.join("user_uni.txt"),
-                            &app.dict_dir.join("user_bi.txt"),
-                            &app.dict_dir.join("user_gate.txt"),
-                        );
+                        app.engine.save_user_model(&app.dict_dir.join("user.db"));
                         app.state.commits_since_save = 0;
                     }
                 }
@@ -431,11 +419,7 @@ unsafe extern "system" fn wnd_proc(
         WM_DESTROY => {
             let guard = APP.lock().unwrap();
             if let Some(app) = guard.as_ref() {
-                app.engine.save_user_model(
-                    &app.dict_dir.join("user_uni.txt"),
-                    &app.dict_dir.join("user_bi.txt"),
-                    &app.dict_dir.join("user_gate.txt"),
-                );
+                app.engine.save_user_model(&app.dict_dir.join("user.db"));
             }
             wm::PostQuitMessage(0);
             0

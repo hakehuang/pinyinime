@@ -22,6 +22,43 @@ const FUZZY_PENALTY: f64 = 2.5; // nats subtracted from fuzzy postings
 const USER_K_UNI: f64 = 1000.0; // user unigram pseudo-count weight
 const USER_K_BI: f64 = 100.0;   // user bigram pseudo-count weight
 const BIGRAM_ALPHA: f64 = 2.0;  // bigram smoothing toward unigram
+
+// user-model database (single binary file, replaces user_uni.txt/user_bi.txt/user_gate.txt)
+const USER_DB_MAGIC: &[u8; 4] = b"PUDB";
+const USER_DB_VERSION: u16 = 1;
+
+/// Atomically replace `path` with `data`:
+///   1. write to a pid-unique temp file in the SAME directory;
+///   2. fsync it so the bytes are on disk before we expose them;
+///   3. rename over the target (atomic within a directory).
+/// The pid-unique name avoids colliding with a concurrent instance or with a
+/// stale temp file left behind by a crashed run. Returns true on success.
+fn atomic_write(path: &Path, data: &[u8]) -> bool {
+    use std::io::Write as _;
+
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("user.db");
+    let tmp = path.with_file_name(format!("{}.{}.tmp", file_name, std::process::id()));
+
+    let mut f = match fs::File::create(&tmp) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    if f.write_all(data).is_err() || f.sync_all().is_err() {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    drop(f);
+
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
 // beam: classic keyed Viterbi keeps one best state per (position, word_id)
 
 #[derive(Clone, Copy, Debug)]
@@ -149,7 +186,74 @@ impl Engine {
         eng
     }
 
-    pub fn load_user_model(&mut self, uni_path: &Path, bi_path: &Path, gate_path: &Path) {
+    pub fn load_user_model(&mut self, db_path: &Path) {
+        if self.load_user_db(db_path) {
+            self.recompute_ln_eff();
+            return;
+        }
+        // One-time migration from the legacy three text files, then persist
+        // in the new binary format and remove the legacy files.
+        let dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+        self.load_user_model_legacy(
+            &dir.join("user_uni.txt"),
+            &dir.join("user_bi.txt"),
+            &dir.join("user_gate.txt"),
+        );
+        self.recompute_ln_eff();
+        if self.save_user_model(db_path) {
+            let _ = fs::remove_file(dir.join("user_uni.txt"));
+            let _ = fs::remove_file(dir.join("user_bi.txt"));
+            let _ = fs::remove_file(dir.join("user_gate.txt"));
+        }
+    }
+
+    /// Load the single binary user-model database. Returns false if absent or
+    /// unreadable, so the caller can fall back to legacy files.
+    fn load_user_db(&mut self, db_path: &Path) -> bool {
+        let data = match fs::read(db_path) {
+            Ok(d) => d,
+            Err(_) => return false,
+        };
+        if data.len() < 8 || &data[..4] != USER_DB_MAGIC {
+            return false;
+        }
+        let mut c = Cur { b: &data, p: 4 };
+        let ver = c.u16();
+        let _flags = c.u16();
+        if ver != USER_DB_VERSION {
+            return false;
+        }
+        let gate_len = c.u32() as usize;
+        if gate_len != N_GATE {
+            return false;
+        }
+        let mut gate = [0.0f64; N_GATE];
+        for g in gate.iter_mut() {
+            *g = f64::from_le_bytes(c.bytes(8).try_into().unwrap());
+        }
+        self.gate_w = gate;
+
+        let n_uni = c.u32() as usize;
+        for _ in 0..n_uni {
+            let id = c.u32();
+            let cnt = u64::from_le_bytes(c.bytes(8).try_into().unwrap());
+            if (id as usize) < self.user_uni.len() {
+                self.user_uni_total += cnt;
+                self.user_uni[id as usize] = cnt;
+            }
+        }
+        let n_bi = c.u32() as usize;
+        for _ in 0..n_bi {
+            let a = c.u32();
+            let b = c.u32();
+            let cnt = u64::from_le_bytes(c.bytes(8).try_into().unwrap());
+            *self.user_bi.entry((a, b)).or_insert(0) += cnt;
+            *self.user_bi_total.entry(a).or_insert(0) += cnt;
+        }
+        true
+    }
+
+    fn load_user_model_legacy(&mut self, uni_path: &Path, bi_path: &Path, gate_path: &Path) {
         if let Ok(s) = fs::read_to_string(uni_path) {
             for line in s.lines() {
                 let mut it = line.split('\t');
@@ -176,7 +280,13 @@ impl Engine {
                 }
             }
         }
-        self.recompute_ln_eff();
+        if let Ok(s) = fs::read_to_string(gate_path) {
+            for (i, line) in s.lines().take(N_GATE).enumerate() {
+                if let Ok(v) = line.trim().parse::<f64>() {
+                    self.gate_w[i] = v;
+                }
+            }
+        }
     }
 
     /// Read-only view of gate weights (for tests/telemetry).
@@ -244,26 +354,42 @@ impl Engine {
         out
     }
 
-    pub fn save_user_model(&self, uni_path: &Path, bi_path: &Path, gate_path: &Path) {
-        let mut s = String::new();
-        for (id, &c) in self.user_uni.iter().enumerate() {
-            if c > 0 {
-                s.push_str(&format!("{}\t{}\n", id, c));
-            }
+    pub fn save_user_model(&self, db_path: &Path) -> bool {
+        let mut buf = Vec::with_capacity(1024);
+        buf.extend_from_slice(USER_DB_MAGIC);
+        buf.extend_from_slice(&USER_DB_VERSION.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&(N_GATE as u32).to_le_bytes());
+        for w in self.gate_w.iter() {
+            buf.extend_from_slice(&w.to_le_bytes());
         }
-        let _ = fs::write(uni_path, s);
-        let mut s = String::new();
+
+        // unigram: non-zero entries only, ascending word_id
+        let uni: Vec<(u32, u64)> = self
+            .user_uni
+            .iter()
+            .enumerate()
+            .filter(|(_, &c)| c > 0)
+            .map(|(id, &c)| (id as u32, c))
+            .collect();
+        buf.extend_from_slice(&(uni.len() as u32).to_le_bytes());
+        for (id, c) in uni {
+            buf.extend_from_slice(&id.to_le_bytes());
+            buf.extend_from_slice(&c.to_le_bytes());
+        }
+
+        // bigram: sorted pairs for deterministic output
         let mut pairs: Vec<(&(u32, u32), &u64)> = self.user_bi.iter().collect();
         pairs.sort_by_key(|(k, _)| **k);
-        for ((a, b), &c) in pairs {
-            s.push_str(&format!("{}\t{}\t{}\n", a, b, c));
+        buf.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
+        for ((a, b), c) in pairs {
+            buf.extend_from_slice(&a.to_le_bytes());
+            buf.extend_from_slice(&b.to_le_bytes());
+            buf.extend_from_slice(&c.to_le_bytes());
         }
-        let _ = fs::write(bi_path, s);
-        let mut g = String::new();
-        for w in self.gate_w.iter() {
-            g.push_str(&format!("{}\n", w));
-        }
-        let _ = fs::write(gate_path, g);
+
+        // atomic replace (pid-unique temp + fsync + rename)
+        atomic_write(db_path, &buf)
     }
 
     pub fn learn(&mut self, words: &[(u32, String, Vec<u16>)]) {

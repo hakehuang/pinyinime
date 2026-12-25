@@ -2,6 +2,8 @@
 target/
 
 # ===== 运行时用户数据（自学习，本地生成，勿提交）=====
+user.db
+user.db.*.tmp
 user_uni.txt
 user_bi.txt
 user_gate.txt

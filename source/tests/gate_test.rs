@@ -49,10 +49,8 @@ fn gate_learning_reorders() {
 fn gate_weights_persist() {
     let dir = std::env::temp_dir().join("ime_gate_test");
     std::fs::create_dir_all(&dir).unwrap();
-    let uni = dir.join("user_uni.txt");
-    let bi = dir.join("user_bi.txt");
-    let gate = dir.join("user_gate.txt");
-    let _ = std::fs::remove_file(&gate);
+    let db = dir.join("user.db");
+    let _ = std::fs::remove_file(&db);
 
     let mut eng = engine();
     let items = eng.suggest("ni", 9);
@@ -61,12 +59,11 @@ fn gate_weights_persist() {
             eng.learn_selection(&items, 1);
         }
     }
-    eng.save_user_model(&uni, &bi, &gate);
-    let saved = std::fs::read_to_string(&gate).unwrap();
-    assert_eq!(saved.lines().count(), 4, "gate file should have 4 weights");
+    eng.save_user_model(&db);
+    assert!(db.exists(), "user.db should be written");
 
     let mut eng2 = engine();
-    eng2.load_user_model(&uni, &bi, &gate);
+    eng2.load_user_model(&db);
     assert_eq!(eng.gate_weights(), eng2.gate_weights(), "gate weights must round-trip");
 }
 

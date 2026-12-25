@@ -59,12 +59,61 @@ from pypinyin import lazy_pinyin            # noqa: E402
 from pypinyin import pinyin as pinyin_fn    # noqa: E402
 from pypinyin import Style                  # noqa: E402
 
-DICT_TXT = DATA / "dict.txt"
 OUT = DATA / "pinyin.new.bin"               # never overwrite the shipped dict/pinyin.bin
-CORPORA = [
-    DATA / "corpus_simple-199801.txt",
-    DATA / "corpus_199801_clear_utf8.txt",
-]
+
+
+def discover_word_lists(data_dir: Path) -> list:
+    """All *.txt in data_dir treated as word lists, except corpus/notes.
+
+    Conventions:
+      - corpus_*.txt                 -> bigram corpus (handled separately)
+      - name contains 说明/readme/note -> skipped (documentation)
+      - every other *.txt            -> word list (词 频率, space or tab)
+    """
+    out = []
+    for p in sorted(data_dir.glob("*.txt")):
+        n = p.name
+        low = n.lower()
+        if n.startswith("corpus_") or "说明" in n or "readme" in low or "note" in low:
+            continue
+        out.append(p)
+    return out
+
+
+def discover_corpora(data_dir: Path) -> list:
+    return sorted(data_dir.glob("corpus_*.txt"))
+
+
+def load_words_file(path: Path, words: dict) -> int:
+    """Merge one word-list file into `words`. Returns how many words it added.
+
+    Tolerant of space/tab separators, integer/float frequencies, and `#`
+    comment lines; only pure-Han words of 1..MAX_WORD_LEN chars are kept.
+    """
+    n = 0
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            w = parts[0]
+            if not is_han(w) or not (1 <= len(w) <= MAX_WORD_LEN):
+                continue
+            try:
+                freq = int(float(parts[1]))
+            except ValueError:
+                continue
+            if freq <= 0:
+                freq = 1
+            if w in words:
+                words[w] = max(words[w], freq)
+            else:
+                words[w] = freq
+                n += 1
+    return n
 
 # fuzzy initial/final maps
 FZ_INIT = {
@@ -143,29 +192,27 @@ class TrieNode:
 
 def main():
     # Optional args:  python build_dict.py [words_file] [output_file]
-    # Default: data/dict.txt -> data/pinyin.new.bin
-    words_file = Path(sys.argv[1]) if len(sys.argv) > 1 else DICT_TXT
+    # Without words_file, auto-merge every word-list *.txt under data/.
+    if len(sys.argv) > 1:
+        word_files = [Path(sys.argv[1])]
+    else:
+        word_files = discover_word_lists(DATA)
+        if not word_files:
+            sys.exit(f"no word-list *.txt found under {DATA} (run fetch_deps.py first)")
     out_file = Path(sys.argv[2]) if len(sys.argv) > 2 else OUT
-    if not words_file.exists():
-        sys.exit(f"missing word list: {words_file} (run fetch_deps.py first)")
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    print(f"word list: {words_file}")
-    print(f"output:    {out_file}")
+    print(f"word lists ({len(word_files)}):")
+    for wf in word_files:
+        print(f"  - {wf.name}")
+    print(f"output: {out_file}")
 
-    # ---------- 1. words & freq ----------
+    # ---------- 1. words & freq (merge all word lists) ----------
     words = {}  # word -> freq
-    with open(words_file, encoding="utf-8") as f:
-        for line in f:
-            parts = line.strip().split(" ")
-            if len(parts) < 2:
-                continue
-            w, freq = parts[0], int(parts[1])
-            if not is_han(w) or not (1 <= len(w) <= MAX_WORD_LEN):
-                continue
-            if w in words:
-                words[w] = max(words[w], freq)
-            else:
-                words[w] = freq
+    for wf in word_files:
+        if not wf.exists():
+            sys.exit(f"missing word list: {wf}")
+        added = load_words_file(wf, words)
+        print(f"  {wf.name}: +{added} words (total {len(words)})")
     print(f"words: {len(words)}")
 
     # ---------- 2. pinyin per word ----------
@@ -314,10 +361,9 @@ def main():
     big = defaultdict(lambda: defaultdict(int))
     prev = None
     n_tokens = 0
-    for corpus_path in CORPORA:
-        if not corpus_path.exists():
-            print(f"corpus missing (skip): {corpus_path}")
-            continue
+    corpora = discover_corpora(DATA)
+    print(f"corpora ({len(corpora)}): {[p.name for p in corpora]}")
+    for corpus_path in corpora:
         with open(corpus_path, encoding="utf-8", errors="ignore") as f:
             for line in f:
                 for tok in line.split():
