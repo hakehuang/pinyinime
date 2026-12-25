@@ -1,0 +1,6 @@
+# 私钥与下载工具不入库
+*.pfx
+key.pem
+osslsigncode/
+*.zip
+*.signed.exe
