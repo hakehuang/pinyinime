@@ -267,8 +267,8 @@ pub fn run() {
         UnhookWindowsHookEx(hook);
         remove_tray_icon(hwnd);
 
-        let guard = APP.lock().unwrap();
-        if let Some(app) = guard.as_ref() {
+        let mut guard = APP.lock().unwrap();
+        if let Some(app) = guard.as_mut() {
             app.engine.save_user_model(&app.dict_dir.join("user.db"));
         }
     }
@@ -417,8 +417,8 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
-            let guard = APP.lock().unwrap();
-            if let Some(app) = guard.as_ref() {
+            let mut guard = APP.lock().unwrap();
+            if let Some(app) = guard.as_mut() {
                 app.engine.save_user_model(&app.dict_dir.join("user.db"));
             }
             wm::PostQuitMessage(0);

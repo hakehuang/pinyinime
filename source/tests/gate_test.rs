@@ -68,6 +68,77 @@ fn gate_weights_persist() {
 }
 
 #[test]
+fn delta_log_roundtrip_across_saves() {
+    let dir = std::env::temp_dir().join("ime_delta_test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("user.db");
+    let _ = std::fs::remove_file(&db);
+
+    let mut eng = engine();
+    let learn_once = |e: &mut Engine, q: &str| {
+        let items = e.suggest(q, 9);
+        if items.len() >= 2 {
+            for _ in 0..5 {
+                e.learn_selection(&items, 1);
+            }
+        }
+    };
+
+    learn_once(&mut eng, "ni");
+    eng.save_user_model(&db); // first write: snapshot
+
+    learn_once(&mut eng, "hao");
+    eng.save_user_model(&db); // append deltas
+
+    let mut eng2 = engine();
+    eng2.load_user_model(&db);
+    assert_eq!(
+        eng.gate_weights(),
+        eng2.gate_weights(),
+        "gate weights must survive snapshot + delta replay"
+    );
+}
+
+#[test]
+fn corrupt_primary_falls_back_to_bak() {
+    let dir = std::env::temp_dir().join("ime_rollback_test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("user.db");
+    let bak = dir.join("user.db.bak");
+    let _ = std::fs::remove_file(&db);
+    let _ = std::fs::remove_file(&bak);
+
+    let mut eng = engine();
+    let learn_once = |e: &mut Engine, q: &str| {
+        let items = e.suggest(q, 9);
+        if items.len() >= 2 {
+            for _ in 0..5 {
+                e.learn_selection(&items, 1);
+            }
+        }
+    };
+
+    learn_once(&mut eng, "ni");
+    eng.save_user_model(&db); // first write (no backup yet)
+    let good = eng.gate_weights();
+
+    learn_once(&mut eng, "hao");
+    eng.save_user_model(&db); // append -> copies user.db to user.db.bak
+    assert!(bak.exists(), "backup should have been created");
+
+    // corrupt the primary file
+    std::fs::write(&db, b"garbage-not-a-valid-db").unwrap();
+
+    let mut eng2 = engine();
+    eng2.load_user_model(&db);
+    assert_eq!(
+        eng2.gate_weights(),
+        good,
+        "should roll back to the last good backup"
+    );
+}
+
+#[test]
 fn gate_does_not_break_word_mode_baseline() {
     // with zero weights, suggestions must match the pure Bayesian ranking
     let eng = engine();

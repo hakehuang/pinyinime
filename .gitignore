@@ -3,6 +3,7 @@ target/
 
 # ===== 运行时用户数据（自学习，本地生成，勿提交）=====
 user.db
+user.db.bak
 user.db.*.tmp
 user_uni.txt
 user_bi.txt
@@ -12,6 +13,7 @@ debug.log
 # ===== 发布/生成产物（可重新构建或生成）=====
 PinyinIME.exe
 dict/pinyin.bin
+data/pinyin.bin
 
 # ===== 下载的依赖与生成词库 =====
 source/dictbuild/python_deps/

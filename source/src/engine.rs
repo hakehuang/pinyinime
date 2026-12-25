@@ -24,8 +24,23 @@ const USER_K_BI: f64 = 100.0;   // user bigram pseudo-count weight
 const BIGRAM_ALPHA: f64 = 2.0;  // bigram smoothing toward unigram
 
 // user-model database (single binary file, replaces user_uni.txt/user_bi.txt/user_gate.txt)
+//
+// Layout (version 2):
+//   [magic "PUDB"][u16 ver=2][u16 flags][u32 snapshot_len]
+//   [snapshot: gate + unigram + bigram]        (snapshot_len bytes)
+//   [append-only delta records ...]            (rest of file; see LOG_* tags)
+//
+// Saving appends only the deltas learned since the last flush; when the delta
+// section grows past USER_DB_COMPACT_BYTES the file is rewritten as a fresh
+// snapshot (KV-cache-style: in-memory state is the cache, the file is the log).
 const USER_DB_MAGIC: &[u8; 4] = b"PUDB";
-const USER_DB_VERSION: u16 = 1;
+const USER_DB_VERSION: u16 = 2;
+const USER_DB_HEADER: usize = 12; // magic(4) + ver(2) + flags(2) + snapshot_len(4)
+
+const LOG_UNI: u8 = 1;   // + u32 word_id            -> user_uni[word_id] += 1
+const LOG_BI: u8 = 2;    // + u32 prev, u32 next     -> user_bi[(prev,next)] += 1
+const LOG_GATE: u8 = 3;  // + 4*f64                 -> set gate_w
+const USER_DB_COMPACT_BYTES: usize = 256 * 1024;
 
 /// Atomically replace `path` with `data`:
 ///   1. write to a pid-unique temp file in the SAME directory;
@@ -55,6 +70,20 @@ fn atomic_write(path: &Path, data: &[u8]) -> bool {
 
     if fs::rename(&tmp, path).is_err() {
         let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+/// Append `data` to the end of `path` and fsync. A crash mid-append leaves a
+/// truncated trailing record, which the loader detects and ignores.
+fn append_bytes(path: &Path, data: &[u8]) -> bool {
+    use std::io::Write as _;
+    let mut f = match fs::OpenOptions::new().create(true).append(true).open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    if f.write_all(data).is_err() || f.sync_all().is_err() {
         return false;
     }
     true
@@ -109,6 +138,9 @@ pub struct Engine {
     // the top candidate (pairwise preference learning).
     gate_w: [f64; N_GATE],
     last_wid: Option<u32>,
+    // --- append-only delta log (kv-cache style WAL) ---
+    pending_log: Vec<u8>,       // serialized deltas not yet flushed to disk
+    flushed_delta_bytes: usize, // delta bytes already appended since last compaction
 }
 
 pub const N_GATE: usize = 4;
@@ -180,6 +212,8 @@ impl Engine {
             user_bi_total: Default::default(),
             gate_w: [0.0; N_GATE],
             last_wid: None,
+            pending_log: Vec::new(),
+            flushed_delta_bytes: 0,
         };
         eng.recompute_ln_eff();
         eng.compute_max_ln();
@@ -188,6 +222,16 @@ impl Engine {
 
     pub fn load_user_model(&mut self, db_path: &Path) {
         if self.load_user_db(db_path) {
+            self.recompute_ln_eff();
+            return;
+        }
+        // Rollback: the primary file is corrupt/unreadable — recover from the
+        // last good copy, then drop the corrupt primary so the next save
+        // rewrites a fresh snapshot.
+        let bak = db_path.with_extension("db.bak");
+        if bak.exists() && self.load_user_db(&bak) {
+            let _ = fs::remove_file(db_path);
+            self.flushed_delta_bytes = 0;
             self.recompute_ln_eff();
             return;
         }
@@ -220,11 +264,35 @@ impl Engine {
         let mut c = Cur { b: &data, p: 4 };
         let ver = c.u16();
         let _flags = c.u16();
-        if ver != USER_DB_VERSION {
+        let (snapshot, deltas): (&[u8], &[u8]) = match ver {
+            // v1: legacy snapshot-only (no delta log)
+            1 => (&data[8..], &[]),
+            // v2: [snapshot_len][snapshot][delta records]
+            2 => {
+                if data.len() < USER_DB_HEADER {
+                    return false;
+                }
+                let snap_len = c.u32() as usize;
+                let snap_end = USER_DB_HEADER + snap_len;
+                if snap_end > data.len() {
+                    return false;
+                }
+                (&data[USER_DB_HEADER..snap_end], &data[snap_end..])
+            }
+            _ => return false,
+        };
+        if !self.parse_snapshot(snapshot) {
             return false;
         }
-        let gate_len = c.u32() as usize;
-        if gate_len != N_GATE {
+        self.flushed_delta_bytes = deltas.len();
+        self.replay_deltas(deltas);
+        true
+    }
+
+    /// Parse a snapshot section (gate weights + unigram + bigram) into self.
+    fn parse_snapshot(&mut self, bytes: &[u8]) -> bool {
+        let mut c = Cur { b: bytes, p: 0 };
+        if c.u32() as usize != N_GATE {
             return false;
         }
         let mut gate = [0.0f64; N_GATE];
@@ -251,6 +319,53 @@ impl Engine {
             *self.user_bi_total.entry(a).or_insert(0) += cnt;
         }
         true
+    }
+
+    /// Replay appended delta records; a truncated trailing record (from a
+    /// crash mid-append) is ignored.
+    fn replay_deltas(&mut self, bytes: &[u8]) {
+        let mut p = 0usize;
+        while p < bytes.len() {
+            let tag = bytes[p];
+            p += 1;
+            match tag {
+                LOG_UNI => {
+                    if p + 4 > bytes.len() {
+                        break;
+                    }
+                    let id = u32::from_le_bytes(bytes[p..p + 4].try_into().unwrap());
+                    p += 4;
+                    if (id as usize) < self.user_uni.len() {
+                        self.user_uni_total += 1;
+                        self.user_uni[id as usize] += 1;
+                    }
+                }
+                LOG_BI => {
+                    if p + 8 > bytes.len() {
+                        break;
+                    }
+                    let a = u32::from_le_bytes(bytes[p..p + 4].try_into().unwrap());
+                    let b = u32::from_le_bytes(bytes[p + 4..p + 8].try_into().unwrap());
+                    p += 8;
+                    *self.user_bi.entry((a, b)).or_insert(0) += 1;
+                    *self.user_bi_total.entry(a).or_insert(0) += 1;
+                }
+                LOG_GATE => {
+                    if p + 8 * N_GATE > bytes.len() {
+                        break;
+                    }
+                    let mut gate = [0.0f64; N_GATE];
+                    for (i, g) in gate.iter_mut().enumerate() {
+                        *g = f64::from_le_bytes(
+                            bytes[p + i * 8..p + i * 8 + 8].try_into().unwrap(),
+                        );
+                    }
+                    p += 8 * N_GATE;
+                    self.gate_w = gate;
+                }
+                _ => break, // unknown tag / partial record
+            }
+        }
     }
 
     fn load_user_model_legacy(&mut self, uni_path: &Path, bi_path: &Path, gate_path: &Path) {
@@ -354,17 +469,50 @@ impl Engine {
         out
     }
 
-    pub fn save_user_model(&self, db_path: &Path) -> bool {
+    pub fn save_user_model(&mut self, db_path: &Path) -> bool {
+        // Rollback: keep the previous good version before mutating the file.
+        if db_path.exists() {
+            let bak = db_path.with_extension("db.bak");
+            let _ = fs::copy(db_path, &bak);
+        }
+        if db_path.exists() {
+            // append only the deltas learned since the last flush (O(deltas))
+            if !self.pending_log.is_empty() {
+                if !append_bytes(db_path, &self.pending_log) {
+                    return false;
+                }
+                self.flushed_delta_bytes += self.pending_log.len();
+                self.pending_log.clear();
+            }
+            // compact: rewrite as a fresh snapshot once the log grows too big
+            if self.flushed_delta_bytes > USER_DB_COMPACT_BYTES {
+                let snapshot = self.serialize_snapshot();
+                if !atomic_write(db_path, &self.build_file(&snapshot, &[])) {
+                    return false;
+                }
+                self.flushed_delta_bytes = 0;
+            }
+            true
+        } else {
+            // first write: the snapshot IS the current state, so the pending
+            // deltas are already baked in and must not be appended again.
+            let snapshot = self.serialize_snapshot();
+            self.pending_log.clear();
+            if !atomic_write(db_path, &self.build_file(&snapshot, &[])) {
+                return false;
+            }
+            self.flushed_delta_bytes = 0;
+            true
+        }
+    }
+
+    fn serialize_snapshot(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(1024);
-        buf.extend_from_slice(USER_DB_MAGIC);
-        buf.extend_from_slice(&USER_DB_VERSION.to_le_bytes());
-        buf.extend_from_slice(&0u16.to_le_bytes());
         buf.extend_from_slice(&(N_GATE as u32).to_le_bytes());
         for w in self.gate_w.iter() {
             buf.extend_from_slice(&w.to_le_bytes());
         }
 
-        // unigram: non-zero entries only, ascending word_id
         let uni: Vec<(u32, u64)> = self
             .user_uni
             .iter()
@@ -378,7 +526,6 @@ impl Engine {
             buf.extend_from_slice(&c.to_le_bytes());
         }
 
-        // bigram: sorted pairs for deterministic output
         let mut pairs: Vec<(&(u32, u32), &u64)> = self.user_bi.iter().collect();
         pairs.sort_by_key(|(k, _)| **k);
         buf.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
@@ -387,9 +534,36 @@ impl Engine {
             buf.extend_from_slice(&b.to_le_bytes());
             buf.extend_from_slice(&c.to_le_bytes());
         }
+        buf
+    }
 
-        // atomic replace (pid-unique temp + fsync + rename)
-        atomic_write(db_path, &buf)
+    fn build_file(&self, snapshot: &[u8], deltas: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(USER_DB_HEADER + snapshot.len() + deltas.len());
+        buf.extend_from_slice(USER_DB_MAGIC);
+        buf.extend_from_slice(&USER_DB_VERSION.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&(snapshot.len() as u32).to_le_bytes());
+        buf.extend_from_slice(snapshot);
+        buf.extend_from_slice(deltas);
+        buf
+    }
+
+    fn push_log_uni(&mut self, wid: u32) {
+        self.pending_log.push(LOG_UNI);
+        self.pending_log.extend_from_slice(&wid.to_le_bytes());
+    }
+
+    fn push_log_bi(&mut self, a: u32, b: u32) {
+        self.pending_log.push(LOG_BI);
+        self.pending_log.extend_from_slice(&a.to_le_bytes());
+        self.pending_log.extend_from_slice(&b.to_le_bytes());
+    }
+
+    fn push_log_gate(&mut self) {
+        self.pending_log.push(LOG_GATE);
+        for w in self.gate_w.iter() {
+            self.pending_log.extend_from_slice(&w.to_le_bytes());
+        }
     }
 
     pub fn learn(&mut self, words: &[(u32, String, Vec<u16>)]) {
@@ -397,10 +571,12 @@ impl Engine {
             let wid = words[i].0;
             self.user_uni_total += 1;
             self.user_uni[wid as usize] += 1;
+            self.push_log_uni(wid);
             if i + 1 < words.len() {
                 let wid2 = words[i + 1].0;
                 *self.user_bi.entry((wid, wid2)).or_insert(0) += 1;
                 *self.user_bi_total.entry(wid).or_insert(0) += 1;
+                self.push_log_bi(wid, wid2);
             }
         }
         self.recompute_ln_eff();
@@ -508,6 +684,7 @@ impl Engine {
                         self.gate_w[i] =
                             (self.gate_w[i] + GATE_LR * grad * d).clamp(-GATE_CLIP, GATE_CLIP);
                     }
+                    self.push_log_gate();
                     let after = self.gate_w;
                     return Some((before, after, chosen_item.word_id, top_item.word_id));
                 }
