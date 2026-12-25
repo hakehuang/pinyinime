@@ -1,0 +1,118 @@
+use ime_engine::Engine;
+use std::path::Path;
+use std::time::Instant;
+
+fn engine() -> Engine {
+    let binding = std::env::var("IME_DICT").unwrap_or_else(|_| "../data/pinyin.bin".into());
+    let path = Path::new(binding.as_str());
+    Engine::load(path).expect("dict load failed")
+}
+
+fn top_texts(eng: &Engine, q: &str, n: usize) -> Vec<String> {
+    eng.suggest(q, n).into_iter().map(|i| i.text).collect()
+}
+
+#[test]
+fn dict_loads() {
+    let t = Instant::now();
+    let eng = engine();
+    let ms = t.elapsed().as_millis();
+    println!("load time: {} ms", ms);
+    assert!(ms < 3000, "load too slow: {} ms", ms);
+}
+
+#[test]
+fn basic_words() {
+    let eng = engine();
+    let texts = top_texts(&eng, "nihao", 9);
+    assert!(texts.iter().any(|t| t == "你好"), "nihao -> {:?}", texts);
+
+    let texts = top_texts(&eng, "jintian", 9);
+    assert!(texts.iter().any(|t| t == "今天"), "jintian -> {:?}", texts);
+
+    let texts = top_texts(&eng, "renmin", 9);
+    assert!(texts.iter().any(|t| t == "人民"), "renmin -> {:?}", texts);
+}
+
+#[test]
+fn segmentation_ambiguity() {
+    // xian: both 先 and 西安 should be reachable
+    let eng = engine();
+    let texts = top_texts(&eng, "xian", 9);
+    assert!(texts.iter().any(|t| t == "先") || texts.iter().any(|t| t == "西安"),
+        "xian -> {:?}", texts);
+    let texts = top_texts(&eng, "xi'an", 9);
+    assert!(texts.iter().any(|t| t == "西安"), "xi'an -> {:?}", texts);
+}
+
+#[test]
+fn sentence_decode() {
+    let eng = engine();
+    let s = eng.decode_best("jintiantianqibucuo").expect("no sentence");
+    let text: String = s.words.iter().map(|w| w.1.clone()).collect();
+    println!("jintiantianqibucuo -> {} ({:?})", text, s.words.iter().map(|w| w.1.clone()).collect::<Vec<_>>());
+    assert!(text.contains("今天"), "sentence: {}", text);
+    assert!(text.contains("天气") || text.contains("天齐") || text.contains("填"), "sentence: {}", text);
+}
+
+#[test]
+fn sentence_decode2() {
+    let eng = engine();
+    for (q, want) in [
+        ("nihao", "你好"),
+        ("nihaoshijie", "你好"),
+        ("zhongguorenmin", "中国人"),
+        ("women", "我们"),
+    ] {
+        if let Some(s) = eng.decode_best(q) {
+            let text: String = s.words.iter().map(|w| w.1.clone()).collect();
+            println!("{} -> {}", q, text);
+            assert!(text.contains(want), "{} -> {}", q, text);
+        }
+    }
+}
+
+#[test]
+fn fuzzy_pinyin() {
+    // typing zang should still surface zhang-words (fuzzy) as well as zang words
+    let eng = engine();
+    let texts = top_texts(&eng, "zang", 12);
+    println!("zang -> {:?}", texts);
+    assert!(texts.iter().any(|t| t.contains("张") || t.contains("脏")),
+        "zang -> {:?}", texts);
+}
+
+#[test]
+fn query_speed() {
+    let eng = engine();
+    let mut worst = 0.0f64;
+    for _ in 0..5 {
+        for q in ["n", "ni", "nihao", "jintiantianqibucuo", "xian", "zhang"] {
+            let t = Instant::now();
+            let _ = eng.suggest(q, 9);
+            worst = worst.max(t.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    println!("worst suggest latency: {:.3} ms", worst);
+    assert!(worst < 25.0, "suggest too slow: {:.3} ms", worst);
+}
+
+#[test]
+fn user_learning_boosts() {
+    let mut eng = engine();
+    // learn a rare-ish word twice, it should rise in candidates
+    let rare = eng
+        .word_candidates("lima", 50)
+        .into_iter()
+        .find(|i| i.text == "篱笆" || i.text == "利马" || i.text == "骊马");
+    let texts0 = top_texts(&eng, "lima", 9);
+    println!("before: {:?}", texts0);
+    if let Some(it) = rare {
+        eng.learn(&[(it.word_id, it.text.clone(), it.text_u16.clone())]);
+        eng.learn(&[(it.word_id, it.text.clone(), it.text_u16.clone())]);
+        let texts1 = top_texts(&eng, "lima", 9);
+        println!("after: {:?}", texts1);
+        assert_eq!(texts1.first().map(|s| s.as_str()), Some(it.text.as_str()));
+    }
+}
+// 注：部分内容可能由AI生成

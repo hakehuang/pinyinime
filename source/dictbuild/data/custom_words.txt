@@ -1,0 +1,7 @@
+# 自定义词表：每行一个「词 频率」（空格分隔，频率越高越靠前）。
+# 只想生成"扩展词库"（放在 PinyinIME/data/pinyin.bin）时，把你要加的词写在这里，
+# 然后运行：  python build_dict.py data/custom_words.txt data/pinyin.ext.bin
+#
+# 例（去掉行首 # 即可用）：
+# 薅羊毛 5000
+# 我的自定义词组 3000

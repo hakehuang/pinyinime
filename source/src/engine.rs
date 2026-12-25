@@ -1,0 +1,1228 @@
+// engine.rs — offline pinyin IME engine (pure logic, platform independent)
+//
+// Architecture:
+//   * Dictionary: syllable-prefix trie flattened to CSR arrays at build time.
+//     Every node stores the max posting freq of its subtree for DFS pruning.
+//   * Word candidates: DFS collecting postings (freq-desc sorted per node).
+//   * Sentence decoding: word lattice over keystroke positions + Bayesian MAP
+//     decoding (Viterbi) with a bigram language model:
+//         P(w2|w1) = (c12 + a * P_eff(w2)) / (c1 + a)
+//     Unigram prior with Dirichlet-style pseudo-count blending of user data:
+//         count_eff(w) = freq(w) + K * user_count(w)
+//   * Fuzzy pinyin (zh/z, ch/c, sh/s, n/l, f/h, an/ang, ...) is expanded at
+//     build time into extra trie postings flagged FUZZY and penalized at query.
+
+use std::fs;
+use std::path::Path;
+
+pub const FLAG_EXACT: u8 = 1;
+pub const FLAG_FUZZY: u8 = 2;
+
+const FUZZY_PENALTY: f64 = 2.5; // nats subtracted from fuzzy postings
+const USER_K_UNI: f64 = 1000.0; // user unigram pseudo-count weight
+const USER_K_BI: f64 = 100.0;   // user bigram pseudo-count weight
+const BIGRAM_ALPHA: f64 = 2.0;  // bigram smoothing toward unigram
+// beam: classic keyed Viterbi keeps one best state per (position, word_id)
+
+#[derive(Clone, Copy, Debug)]
+pub struct Posting {
+    pub word_off: u32,
+    pub word_len: u16, // in utf16 code units
+    pub freq: u32,
+    pub word_id: u32,
+    pub flags: u8,
+}
+
+pub struct Dict {
+    pub syll: Vec<String>,
+    child_first: Vec<u32>,
+    child_count: Vec<u16>,
+    post_first: Vec<u32>,
+    post_count: Vec<u16>,
+    #[allow(dead_code)]
+    max_freq: Vec<u32>,
+    child_syl: Vec<u16>,
+    child_node: Vec<u32>,
+    posts: Vec<Posting>,
+    pool: Vec<u8>, // utf-16le words
+    word_freq: Vec<u32>,
+    // bigram: parallel arrays, prev ids ascending
+    bi_prev_id: Vec<u32>,
+    bi_prev_total: Vec<u32>,
+    bi_first: Vec<u32>, // index into bi_pairs
+    bi_pairs: Vec<(u32, u32)>, // (next_id, count)
+}
+
+const PRUNE_WORD_MODE: f32 = 1.61; // ln(5): skip subtree if max eff-freq < 5
+const PRUNE_SENTENCE: f32 = 3.91; // ln(50): stricter pruning for sentence lattice
+const PARTIAL_SENT_PEN: f64 = 3.0; // nats: predictive last-word completion
+
+pub struct Engine {
+    dict: Dict,
+    uni_total: f64,
+    ln_eff: Vec<f32>, // ln(freq + K*n_user) per word_id
+    max_ln: Vec<f32>, // per trie node: max ln_eff in subtree (computed)
+    user_uni: Vec<u64>, // per word_id
+    user_bi: std::collections::HashMap<(u32, u32), u64>,
+    user_uni_total: u64,
+    user_bi_total: std::collections::HashMap<u32, u64>,
+    // --- MoE-style gating layer ---
+    // score(w) = base(w) + Σ w_i * x_i(w); weights start at 0 so the Bayesian
+    // MAP semantics is the default. Weights move only when the user overrides
+    // the top candidate (pairwise preference learning).
+    gate_w: [f64; N_GATE],
+    last_wid: Option<u32>,
+}
+
+pub const N_GATE: usize = 4;
+const GATE_LR: f64 = 0.05;
+const GATE_CLIP: f64 = 4.0;
+
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub text: String,
+    pub text_u16: Vec<u16>,
+    pub word_id: u32,
+    pub partial: bool,
+    pub score: f64,
+    pub freq: u32,
+    pub fuzzy: bool,
+    pub is_sentence: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Sentence {
+    pub words: Vec<(u32, String, Vec<u16>)>, // (word_id, text, utf16)
+    pub score: f64,
+}
+
+impl Engine {
+    // ---------------- loading ----------------
+
+    pub fn load(bin_path: &Path) -> Result<Self, String> {
+        let data = fs::read(bin_path).map_err(|e| format!("read {:?}: {e}", bin_path))?;
+        let dict = parse_dict(&data)?;
+        Ok(Self::from_dict(dict))
+    }
+
+    /// Load the base dictionary, then (if present) merge an extension
+    /// dictionary on top of it. Extension word ids continue after the base
+    /// ids, so base ids are unchanged and the user model stays compatible.
+    /// A missing or unreadable extension is ignored (base still loads).
+    pub fn load_with_ext(base_path: &Path, ext_path: &Path) -> Result<Self, String> {
+        let base_data = fs::read(base_path).map_err(|e| format!("read {:?}: {e}", base_path))?;
+        let base = parse_dict(&base_data)?;
+        let dict = if ext_path.exists() {
+            let ext = fs::read(ext_path)
+                .map_err(|e| format!("read {:?}: {e}", ext_path))
+                .and_then(|data| parse_dict(&data));
+            match ext {
+                Ok(ext) => Dict::merge(base, ext),
+                Err(e) => {
+                    eprintln!("warning: ignoring extension dict {:?}: {}", ext_path, e);
+                    base
+                }
+            }
+        } else {
+            base
+        };
+        Ok(Self::from_dict(dict))
+    }
+
+    fn from_dict(dict: Dict) -> Self {
+        let uni_total: f64 = dict.word_freq.iter().map(|&f| f as f64).sum();
+        let n = dict.word_freq.len();
+        let mut eng = Engine {
+            dict,
+            uni_total,
+            ln_eff: vec![0.0; n],
+            max_ln: Vec::new(),
+            user_uni: vec![0; n],
+            user_bi: Default::default(),
+            user_uni_total: 0,
+            user_bi_total: Default::default(),
+            gate_w: [0.0; N_GATE],
+            last_wid: None,
+        };
+        eng.recompute_ln_eff();
+        eng.compute_max_ln();
+        eng
+    }
+
+    pub fn load_user_model(&mut self, uni_path: &Path, bi_path: &Path, gate_path: &Path) {
+        if let Ok(s) = fs::read_to_string(uni_path) {
+            for line in s.lines() {
+                let mut it = line.split('\t');
+                if let (Some(id), Some(cnt)) = (it.next(), it.next()) {
+                    if let (Ok(id), Ok(cnt)) = (id.parse::<u32>(), cnt.parse::<u64>()) {
+                        if (id as usize) < self.user_uni.len() {
+                            self.user_uni_total += cnt;
+                            self.user_uni[id as usize] = cnt;
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(s) = fs::read_to_string(bi_path) {
+            for line in s.lines() {
+                let mut it = line.split('\t');
+                if let (Some(a), Some(b), Some(c)) = (it.next(), it.next(), it.next()) {
+                    if let (Ok(a), Ok(b), Ok(c)) =
+                        (a.parse::<u32>(), b.parse::<u32>(), c.parse::<u64>())
+                    {
+                        *self.user_bi.entry((a, b)).or_insert(0) += c;
+                        *self.user_bi_total.entry(a).or_insert(0) += c;
+                    }
+                }
+            }
+        }
+        self.recompute_ln_eff();
+    }
+
+    /// Read-only view of gate weights (for tests/telemetry).
+    pub fn gate_weights(&self) -> [f64; N_GATE] {
+        self.gate_w
+    }
+
+    /// Full diagnostic dump for one query: segmentation, candidate score
+    /// breakdown (base + gate contribution + flags), gate weights, timing.
+    pub fn explain(&self, letters: &str, max_items: usize) -> String {
+        let t0 = std::time::Instant::now();
+        let mut out = String::new();
+        out.push_str(&format!("input: {}\n", letters));
+
+        // segmentation of the best sentence
+        if let Some(sent) = self.decode_best(letters) {
+            let segs: Vec<&str> = sent.words.iter().map(|w| w.1.as_str()).collect();
+            out.push_str(&format!("segmentation: {}\n", segs.join(" | ")));
+        } else {
+            out.push_str("segmentation: (none)\n");
+        }
+
+        let w = self.gate_w;
+        out.push_str(&format!(
+            "gate: ctx={:.3} len={:.3} user={:.3} repeat={:.3}\n",
+            w[0], w[1], w[2], w[3]
+        ));
+
+        let items = self.suggest(letters, max_items);
+        out.push_str(&format!("candidates ({}):\n", items.len()));
+        let lnz = self.ln_z();
+        for (i, it) in items.iter().enumerate() {
+            let kind = if it.is_sentence {
+                "sentence"
+            } else if it.partial {
+                "partial"
+            } else {
+                "word"
+            };
+            out.push_str(&format!(
+                "  {}. {} [score {:.2} freq {} fuzzy {} kind {} wid {}]\n",
+                i + 1,
+                it.text,
+                it.score,
+                it.freq,
+                it.fuzzy,
+                kind,
+                it.word_id
+            ));
+            if i < 5 && !it.is_sentence {
+                let x = self.gate_features(it.word_id, it.text_u16.len());
+                let uni = self.ln_eff[it.word_id as usize] as f64 - lnz;
+                out.push_str(&format!(
+                    "     uni={:.2} gate=[ctx {:.2} | len {:.2} | user {:.2} | repeat {:.2}] dot={:.2}\n",
+                    uni,
+                    w[0] * x[0],
+                    w[1] * x[1],
+                    w[2] * x[2],
+                    w[3] * x[3],
+                    self.gate_dot(&x)
+                ));
+            }
+        }
+        out.push_str(&format!("time: {} us\n", t0.elapsed().as_micros()));
+        out
+    }
+
+    pub fn save_user_model(&self, uni_path: &Path, bi_path: &Path, gate_path: &Path) {
+        let mut s = String::new();
+        for (id, &c) in self.user_uni.iter().enumerate() {
+            if c > 0 {
+                s.push_str(&format!("{}\t{}\n", id, c));
+            }
+        }
+        let _ = fs::write(uni_path, s);
+        let mut s = String::new();
+        let mut pairs: Vec<(&(u32, u32), &u64)> = self.user_bi.iter().collect();
+        pairs.sort_by_key(|(k, _)| **k);
+        for ((a, b), &c) in pairs {
+            s.push_str(&format!("{}\t{}\t{}\n", a, b, c));
+        }
+        let _ = fs::write(bi_path, s);
+        let mut g = String::new();
+        for w in self.gate_w.iter() {
+            g.push_str(&format!("{}\n", w));
+        }
+        let _ = fs::write(gate_path, g);
+    }
+
+    pub fn learn(&mut self, words: &[(u32, String, Vec<u16>)]) {
+        for i in 0..words.len() {
+            let wid = words[i].0;
+            self.user_uni_total += 1;
+            self.user_uni[wid as usize] += 1;
+            if i + 1 < words.len() {
+                let wid2 = words[i + 1].0;
+                *self.user_bi.entry((wid, wid2)).or_insert(0) += 1;
+                *self.user_bi_total.entry(wid).or_insert(0) += 1;
+            }
+        }
+        self.recompute_ln_eff();
+        self.compute_max_ln();
+    }
+
+    fn compute_max_ln(&mut self) {
+        // BFS order guarantees child index > parent index; reverse pass works.
+        let n_nodes = self.dict.child_first.len();
+        let mut max_ln = vec![f32::NEG_INFINITY; n_nodes];
+        for i in (0..n_nodes).rev() {
+            let mut m = f32::NEG_INFINITY;
+            let a = self.dict.post_first[i] as usize;
+            let n = self.dict.post_count[i] as usize;
+            for k in a..a + n {
+                let v = self.ln_eff[self.dict.posts[k].word_id as usize];
+                if v > m {
+                    m = v;
+                }
+            }
+            let ca = self.dict.child_first[i] as usize;
+            let cn = self.dict.child_count[i] as usize;
+            for k in ca..ca + cn {
+                let v = max_ln[self.dict.child_node[k] as usize];
+                if v > m {
+                    m = v;
+                }
+            }
+            max_ln[i] = m;
+        }
+        self.max_ln = max_ln;
+    }
+
+    /// MoE-style gate: features for one candidate.
+    /// x0 context-expert : bigram gain over unigram given last committed word
+    /// x1 length-expert  : longer (more specific) words
+    /// x2 user-expert    : pure user-history strength (log scale)
+    /// x3 repeat-expert  : same word as last commit
+    fn gate_features(&self, wid: u32, len: usize) -> [f64; N_GATE] {
+        let lnz = self.ln_z();
+        let uni = self.ln_eff[wid as usize] as f64 - lnz;
+        let mut x = [0.0; N_GATE];
+        x[0] = match self.last_wid {
+            Some(w1) => {
+                let bg = self.bigram_logp(w1, wid, lnz);
+                if self.bigram_count(w1, wid) > 0 { bg - uni } else { 0.0 }
+            }
+            None => 0.0,
+        };
+        x[1] = (len as f64 - 1.0) * 0.2;
+        x[2] = (1.0 + self.user_uni[wid as usize] as f64).ln();
+        x[3] = if self.last_wid == Some(wid) { 1.0 } else { 0.0 };
+        x
+    }
+
+    fn gate_dot(&self, x: &[f64; N_GATE]) -> f64 {
+        let mut acc = 0.0;
+        for i in 0..N_GATE {
+            acc += self.gate_w[i] * x[i];
+        }
+        acc
+    }
+
+    /// Online pairwise preference learning (RankNet-style).
+    /// Called with the candidate list AS SHOWN and the index the user picked.
+    /// Moving weights only when the user overrides the model's #1 keeps the
+    /// Bayesian ranking stable by default.
+    /// Returns Some((before, after, chosen_wid, top_wid)) when a pairwise gate
+    /// update was applied; None when the commit agreed with the model.
+    pub fn learn_selection(
+        &mut self,
+        items: &[Item],
+        chosen: usize,
+    ) -> Option<([f64; N_GATE], [f64; N_GATE], u32, u32)> {
+        if chosen >= items.len() {
+            return None;
+        }
+        // unigram pseudo-count for the chosen word
+        let chosen_item = &items[chosen];
+        self.learn(&[(chosen_item.word_id, chosen_item.text.clone(), chosen_item.text_u16.clone())]);
+
+        // Pairwise update against the model's top WORD candidate.
+        // Sentence posteriors live on a different scale than word scores, so
+        // comparisons are word-vs-word only; committing the sentence itself
+        // carries no correction signal (it agreed with the model).
+        if !chosen_item.is_sentence {
+            if let Some(t) = items.iter().position(|i| !i.is_sentence) {
+                if chosen != t {
+                    let before = self.gate_w;
+                    let top_item = &items[t];
+                    let (xc, xt) = (
+                        self.gate_features(chosen_item.word_id, chosen_item.text_u16.len()),
+                        self.gate_features(top_item.word_id, top_item.text_u16.len()),
+                    );
+                    // consistent base on both sides: corpus+user prior in nats
+                    let lnz = self.ln_z();
+                    let base_c = self.ln_eff[chosen_item.word_id as usize] as f64 - lnz;
+                    let base_t = self.ln_eff[top_item.word_id as usize] as f64 - lnz;
+                    let sc = base_c + self.gate_dot(&xc);
+                    let stt = base_t + self.gate_dot(&xt);
+                    let p = 1.0 / (1.0 + (-(sc - stt)).exp());
+                    let grad = 1.0 - p; // want sc > stt
+                    for i in 0..N_GATE {
+                        let d = xc[i] - xt[i];
+                        self.gate_w[i] =
+                            (self.gate_w[i] + GATE_LR * grad * d).clamp(-GATE_CLIP, GATE_CLIP);
+                    }
+                    let after = self.gate_w;
+                    return Some((before, after, chosen_item.word_id, top_item.word_id));
+                }
+            }
+        }
+        self.last_wid = Some(chosen_item.word_id);
+        None
+    }
+
+    fn recompute_ln_eff(&mut self) {
+        let k = USER_K_UNI;
+        for w in 0..self.ln_eff.len() {
+            let eff = self.dict.word_freq[w] as f64 + k * self.user_uni[w] as f64;
+            self.ln_eff[w] = eff.max(1e-9).ln() as f32;
+        }
+    }
+
+    fn ln_z(&self) -> f64 {
+        (self.uni_total + USER_K_UNI * self.user_uni_total as f64).ln()
+    }
+
+    // ---------------- text helpers ----------------
+
+    pub fn word_utf16(&self, p: &Posting) -> Vec<u16> {
+        let off = p.word_off as usize; // byte offset into pool
+        let n = p.word_len as usize * 2; // utf-16le: 2 bytes per code unit
+        let bytes = &self.dict.pool[off..off + n];
+        bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect()
+    }
+
+    pub fn word_string(&self, p: &Posting) -> String {
+        let u = self.word_utf16(p);
+        String::from_utf16_lossy(&u)
+    }
+
+    fn item_from_post(&self, p: &Posting, partial: bool, fuzzy_pen: f64) -> Item {
+        let u16s = self.word_utf16(p);
+        let score = self.ln_eff[p.word_id as usize] as f64
+            - if p.flags & FLAG_FUZZY != 0 { fuzzy_pen } else { 0.0 };
+        Item {
+            text: String::from_utf16_lossy(&u16s),
+            text_u16: u16s,
+            word_id: p.word_id,
+            partial,
+            score,
+            freq: p.freq,
+            fuzzy: p.flags & FLAG_FUZZY != 0,
+            is_sentence: false,
+        }
+    }
+
+    // ---------------- trie queries ----------------
+
+    fn children_pruned(
+        &self,
+        node: u32,
+        min_ln: f32,
+    ) -> impl Iterator<Item = (u16, u32)> + '_ {
+        let a = self.dict.child_first[node as usize] as usize;
+        let n = self.dict.child_count[node as usize] as usize;
+        (a..a + n)
+            .map(move |i| (self.dict.child_syl[i], self.dict.child_node[i]))
+            .filter(move |&(_, ch)| self.max_ln[ch as usize] >= min_ln)
+    }
+
+    fn node_posts_dual(
+        &self,
+        node: u32,
+        cap_exact: usize,
+        cap_fuzzy: usize,
+    ) -> Vec<Posting> {
+        // posts are freq-desc sorted; keep the strongest exact and fuzzy ones
+        // separately so high-freq fuzzy variants cannot crowd out exact words.
+        let mut ex = Vec::new();
+        let mut fz = Vec::new();
+        for &p in self.node_posts(node) {
+            if p.flags & FLAG_FUZZY != 0 {
+                if fz.len() < cap_fuzzy {
+                    fz.push(p);
+                }
+            } else if ex.len() < cap_exact {
+                ex.push(p);
+            }
+        }
+        ex.extend(fz);
+        ex
+    }
+
+    fn node_posts(&self, node: u32) -> &[Posting] {
+        let a = self.dict.post_first[node as usize] as usize;
+        let n = self.dict.post_count[node as usize] as usize;
+        &self.dict.posts[a..a + n]
+    }
+
+    fn syl_bytes(&self, syl_id: u16) -> &[u8] {
+        self.dict.syll[syl_id as usize].as_bytes()
+    }
+
+    /// Parse raw input: keep a-z, drop everything else, and record apostrophe
+    /// positions as hard syllable boundaries (letter indices).
+    fn parse_input(letters: &str) -> (Vec<u8>, Vec<usize>) {
+        let mut out = Vec::new();
+        let mut bounds = Vec::new();
+        for b in letters.bytes() {
+            match b {
+                b'a'..=b'z' => out.push(b),
+                b'\'' => {
+                    if !out.is_empty() && out.len() < usize::MAX {
+                        bounds.push(out.len());
+                    }
+                }
+                _ => {}
+            }
+        }
+        (out, bounds)
+    }
+
+    fn crosses_boundary(bounds: &[usize], start: usize, end: usize) -> bool {
+        // strict interior boundary
+        bounds.iter().any(|&b| b > start && b < end)
+    }
+
+    /// Word-mode candidates: words matching the keystroke prefix from position 0.
+    /// Collects scored posting refs first, materializes strings only for top-k.
+    pub fn word_candidates(&self, letters: &str, k: usize) -> Vec<Item> {
+        let (letters, bounds) = Self::parse_input(letters);
+        if letters.is_empty() {
+            return vec![];
+        }
+        const PER_NODE_CAP: usize = 48;
+        const PARTIAL_PENALTY: f64 = 6.0; // predictive completions rank below exact
+        const FUZZY_CROSS_PENALTY: f64 = 2.0; // fuzzy reading likely crosses a stated boundary
+        let align_bonus = if bounds.is_empty() { 0.0 } else { 4.0 };
+        let has_bounds = !bounds.is_empty();
+        let n_bounds_in = |a: usize, b: usize| bounds.iter().filter(|&&x| x > a && x < b).count();
+        let mut raw: Vec<(f64, bool, Posting)> = Vec::new();
+        let mut seen_wid: std::collections::HashMap<u32, usize> = Default::default();
+        let mut stack: Vec<(u32, usize, usize)> = vec![(0, 0, 0)]; // (node, i, aligned)
+        while let Some((node, i, aligned)) = stack.pop() {
+            if i == letters.len() {
+                let aligned_full = aligned == n_bounds_in(0, i);
+                for p in self.node_posts_dual(node, PER_NODE_CAP, PER_NODE_CAP / 2) {
+                    let fuzzy = p.flags & FLAG_FUZZY != 0;
+                    let mut d = 0.0;
+                    if fuzzy {
+                        d -= FUZZY_PENALTY;
+                        if has_bounds {
+                            d -= FUZZY_CROSS_PENALTY;
+                        }
+                    } else if aligned_full {
+                        d += align_bonus;
+                    }
+                    let x = self.gate_features(p.word_id, p.word_len as usize);
+                    let score = self.ln_eff[p.word_id as usize] as f64 + d + self.gate_dot(&x);
+                    self.push_post(&mut raw, &mut seen_wid, p, false, score);
+                }
+                // one-level lookahead: words extending the typed prefix
+                for (_s, ch) in self.children_pruned(node, PRUNE_WORD_MODE) {
+                    for p in self.node_posts_dual(ch, PER_NODE_CAP / 2, PER_NODE_CAP / 4) {
+                        let fuzzy = p.flags & FLAG_FUZZY != 0;
+                        let mut d = -PARTIAL_PENALTY;
+                        if fuzzy {
+                            d -= FUZZY_PENALTY;
+                        }
+                        let x = self.gate_features(p.word_id, p.word_len as usize);
+                        let score = self.ln_eff[p.word_id as usize] as f64 + d + self.gate_dot(&x);
+                        self.push_post(&mut raw, &mut seen_wid, p, true, score);
+                    }
+                }
+            } else {
+                let rem = &letters[i..];
+                for (syl_id, ch) in self.children_pruned(node, PRUNE_WORD_MODE) {
+                    let sb = self.syl_bytes(syl_id);
+                    if sb.len() <= rem.len() && &rem[..sb.len()] == sb {
+                        let j = i + sb.len();
+                        if !Self::crosses_boundary(&bounds, i, j) {
+                            let al = aligned + bounds.iter().filter(|&&b| b == j).count();
+                            stack.push((ch, j, al));
+                        }
+                    } else if rem.len() < sb.len() && sb.starts_with(rem) {
+                        // partial last syllable; must not cross a boundary either
+                        if !Self::crosses_boundary(&bounds, i, letters.len()) {
+                            let aligned_full = aligned == n_bounds_in(0, i);
+                            for p in self.node_posts_dual(ch, PER_NODE_CAP / 2, PER_NODE_CAP / 4) {
+                                let fuzzy = p.flags & FLAG_FUZZY != 0;
+                                let mut d = -PARTIAL_PENALTY;
+                                if fuzzy {
+                                    d -= FUZZY_PENALTY;
+                                    if has_bounds {
+                                        d -= FUZZY_CROSS_PENALTY;
+                                    }
+                                } else if aligned_full {
+                                    d += align_bonus;
+                                }
+                                let x = self.gate_features(p.word_id, p.word_len as usize);
+                                let score =
+                                    self.ln_eff[p.word_id as usize] as f64 + d + self.gate_dot(&x);
+                                self.push_post(&mut raw, &mut seen_wid, p, true, score);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        raw.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        if std::env::var("IME_DEBUG").is_ok() {
+            for (sc, pt, pp) in raw.iter().take(5) {
+                eprintln!("RAW top: {:.2} partial={} {} (wid {})", sc, pt, self.word_string(pp), pp.word_id);
+            }
+        }
+        let mut out = Vec::with_capacity(k);
+        let mut seen_text = std::collections::HashSet::new();
+        for (score, partial, p) in raw.into_iter().take(k * 2) {
+            let mut it = self.item_from_post(&p, partial, 0.0);
+            it.score = score;
+            if seen_text.insert(it.text.clone()) {
+                out.push(it);
+            }
+            if out.len() >= k {
+                break;
+            }
+        }
+        out
+    }
+
+    fn push_post(
+        &self,
+        raw: &mut Vec<(f64, bool, Posting)>,
+        seen_wid: &mut std::collections::HashMap<u32, usize>,
+        p: Posting,
+        partial: bool,
+        score: f64,
+    ) {
+        let _ = partial;
+        match seen_wid.get(&p.word_id) {
+            Some(&i) => {
+                if score > raw[i].0 {
+                    raw[i] = (score, partial, p);
+                }
+            }
+            None => {
+                seen_wid.insert(p.word_id, raw.len());
+                raw.push((score, partial, p));
+            }
+        }
+    }
+
+    /// Build the word lattice: arcs[start] = list of (end, posting, partial)
+    fn build_lattice(
+        &self,
+        letters: &[u8],
+        bounds: &[usize],
+    ) -> Vec<Vec<(usize, Posting, bool, bool)>> {
+        let l = letters.len();
+        const ARC_CAP: usize = 384;
+        const LOOKAHEAD_CAP: usize = 64;
+        let n_bounds_in = |a: usize, b: usize| bounds.iter().filter(|&&x| x > a && x < b).count();
+        let mut arcs: Vec<Vec<(usize, Posting, bool, bool)>> = vec![Vec::new(); l + 1]; // (end, post, partial, aligned)
+        for start in 0..l {
+            let mut stack: Vec<(u32, usize, usize)> = vec![(0, start, 0)]; // (node, i, aligned)
+            while let Some((node, i, aligned)) = stack.pop() {
+                let rem = &letters[i..];
+                for (syl_id, ch) in self.children_pruned(node, PRUNE_SENTENCE) {
+                    let sb = self.syl_bytes(syl_id);
+                    if sb.len() <= rem.len() && &rem[..sb.len()] == sb {
+                        let j = i + sb.len();
+                        if Self::crosses_boundary(bounds, i, j) {
+                            continue; // hard boundary inside a word: forbidden
+                        }
+                        let al = aligned + bounds.iter().filter(|&&b| b == j).count();
+                        let full_align = al == n_bounds_in(start, j);
+                        for p in self.node_posts_dual(ch, ARC_CAP, ARC_CAP / 5) {
+                            arcs[start].push((j, p, false, full_align));
+                        }
+                        stack.push((ch, j, al));
+                    } else if rem.len() < sb.len() && sb.starts_with(rem) {
+                        // partial syllable: only valid when it ends the input,
+                        // and must not cross a hard boundary
+                        if i + rem.len() == l && !Self::crosses_boundary(bounds, i, l) {
+                            let full_align = aligned == n_bounds_in(start, l);
+                            for p in self.node_posts_dual(ch, LOOKAHEAD_CAP, LOOKAHEAD_CAP / 4) {
+                                arcs[start].push((l, p, true, full_align));
+                            }
+                        }
+                    }
+                }
+            }
+            if arcs[start].len() > ARC_CAP {
+                arcs[start].sort_by(|a, b| b.1.freq.cmp(&a.1.freq));
+                arcs[start].truncate(ARC_CAP);
+            }
+        }
+        arcs
+    }
+
+    /// Bayesian MAP sentence decoding (Viterbi).
+    pub fn decode_best(&self, letters: &str) -> Option<Sentence> {
+        self.decode_kbest(letters, 1).into_iter().next()
+    }
+
+    pub fn decode_kbest(&self, letters: &str, kbest: usize) -> Vec<Sentence> {
+        let (letters, bounds) = Self::parse_input(letters);
+        if letters.is_empty() {
+            return vec![];
+        }
+        let l = letters.len();
+        let arcs = self.build_lattice(&letters, &bounds);
+
+        // Classic keyed Viterbi: one best state per (position, last_word_id).
+        // Backpointers reference keys, not mutable slot indices, so they can
+        // never go stale.
+        #[derive(Clone)]
+        struct VState {
+            score: f64,
+            back: (usize, i64), // (prev position, prev last_wid, -1 = start)
+            arc: usize,
+        }
+        let mut states: std::collections::HashMap<(usize, i64), VState> = Default::default();
+        states.insert((0, -1), VState { score: 0.0, back: (0, -1), arc: 0 });
+
+        // positions to process in ascending order
+        let mut pos_states: Vec<Vec<i64>> = vec![Vec::new(); l + 1];
+        pos_states[0].push(-1);
+
+        let ln_z = self.ln_z();
+        for pos in 0..l {
+            let wids = std::mem::take(&mut pos_states[pos]);
+            for last_wid in wids {
+                let key = (pos, last_wid);
+                let st = match states.get(&key) {
+                    Some(s) => s.clone(),
+                    None => continue,
+                };
+                for (ai, &(end, ref p, partial, _aligned)) in arcs[pos].iter().enumerate() {
+                    let w2 = p.word_id;
+                    let logp = if last_wid < 0 {
+                        self.ln_eff[w2 as usize] as f64 - ln_z
+                    } else {
+                        self.bigram_logp(last_wid as u32, w2, ln_z)
+                    };
+                    let fuzzy_pen = if p.flags & FLAG_FUZZY != 0 { FUZZY_PENALTY } else { 0.0 };
+                    // predictive completion of an unfinished last syllable must
+                    // lose to exact matches unless it is far more probable
+                    let partial_pen = if partial { PARTIAL_SENT_PEN } else { 0.0 };
+                    let score = st.score + logp - fuzzy_pen - partial_pen;
+                    let nkey = (end, w2 as i64);
+                    let better = match states.get(&nkey) {
+                        Some(old) => score > old.score,
+                        None => true,
+                    };
+                    if better {
+                        let is_new = !states.contains_key(&nkey);
+                        states.insert(
+                            nkey,
+                            VState { score, back: (pos, last_wid), arc: ai },
+                        );
+                        if is_new {
+                            pos_states[end].push(w2 as i64);
+                        }
+                    }
+                }
+            }
+        }
+
+        // collect best states at position l, sort by score
+        let finals: Vec<(i64, f64)> = states
+            .iter()
+            .filter(|((p, _), _)| *p == l)
+            .map(|((_, w), s)| (*w, s.score))
+            .collect();
+        let mut finals = finals;
+        finals.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+
+        let mut out = Vec::new();
+        for &(wid, score) in finals.iter().take(kbest) {
+            let mut words_rev = Vec::new();
+            let mut pos = l;
+            let mut cur_wid = wid;
+            loop {
+                let st = match states.get(&(pos, cur_wid)) {
+                    Some(s) => s.clone(),
+                    None => break,
+                };
+                let p = arcs[st.back.0][st.arc].1.clone();
+                let text_u16 = self.word_utf16(&p);
+                let text = String::from_utf16_lossy(&text_u16);
+                words_rev.push((p.word_id, text, text_u16));
+                if st.back.1 < 0 {
+                    break;
+                }
+                pos = st.back.0;
+                cur_wid = st.back.1;
+            }
+            words_rev.reverse();
+            out.push(Sentence { words: words_rev, score });
+        }
+        out
+    }
+
+    fn bigram_logp(&self, w1: u32, w2: u32, ln_z: f64) -> f64 {
+        let c12_corpus = self.bigram_count(w1, w2);
+        let c1_corpus = self.bigram_total(w1);
+        let c12_user = *self.user_bi.get(&(w1, w2)).unwrap_or(&0) as f64;
+        let c1_user = *self.user_bi_total.get(&w1).unwrap_or(&0) as f64;
+        let c12 = c12_corpus as f64 + USER_K_BI * c12_user;
+        let c1 = c1_corpus as f64 + USER_K_BI * c1_user;
+        let p_uni2 = (self.ln_eff[w2 as usize] as f64 - ln_z).exp();
+        ((c12 + BIGRAM_ALPHA * p_uni2) / (c1 + BIGRAM_ALPHA)).ln()
+    }
+
+    fn bigram_count(&self, w1: u32, w2: u32) -> u32 {
+        if let Some(i) = self.bigram_prev_index(w1) {
+            let a = self.dict.bi_first[i] as usize;
+            let b = if i + 1 < self.dict.bi_first.len() {
+                self.dict.bi_first[i + 1] as usize
+            } else {
+                self.dict.bi_pairs.len()
+            };
+            for &(nid, cnt) in &self.dict.bi_pairs[a..b] {
+                if nid == w2 {
+                    return cnt;
+                }
+            }
+        }
+        0
+    }
+
+    fn bigram_total(&self, w1: u32) -> u32 {
+        if let Some(i) = self.bigram_prev_index(w1) {
+            return self.dict.bi_prev_total[i];
+        }
+        0
+    }
+
+    fn bigram_prev_index(&self, w1: u32) -> Option<usize> {
+        self.dict.bi_prev_id.binary_search(&w1).ok()
+    }
+
+    // ---------------- suggestion ----------------
+
+    /// Unified suggestion: [0] best sentence, then word candidates (deduped).
+    pub fn suggest(&self, letters: &str, max_items: usize) -> Vec<Item> {
+        let mut out: Vec<Item> = Vec::new();
+        if let Some(s) = self.decode_best(letters) {
+            if !s.words.is_empty() {
+                let mut text_u16 = Vec::new();
+                for (_, _, u) in &s.words {
+                    text_u16.extend_from_slice(u);
+                }
+                out.push(Item {
+                    text: String::from_utf16_lossy(&text_u16),
+                    text_u16,
+                    word_id: s.words[0].0,
+                    partial: false,
+                    score: s.score,
+                    freq: 0,
+                    fuzzy: false,
+                    is_sentence: true,
+                });
+            }
+        }
+        let mut seen: std::collections::HashSet<String> =
+            out.iter().map(|i| i.text.clone()).collect();
+        for it in self.word_candidates(letters, max_items * 3) {
+            if seen.insert(it.text.clone()) {
+                out.push(it);
+            }
+            if out.len() >= max_items * 3 {
+                break;
+            }
+        }
+        out.truncate(max_items);
+        out
+    }
+}
+
+fn push_dedup(out: &mut Vec<Item>, seen: &mut std::collections::HashMap<u32, usize>, it: Item) {
+    match seen.get(&it.word_id) {
+        Some(&i) => {
+            if it.score > out[i].score {
+                out[i] = it;
+            }
+        }
+        None => {
+            seen.insert(it.word_id, out.len());
+            out.push(it);
+        }
+    }
+}
+
+// ---------------- binary parsing ----------------
+
+struct Cur<'a> {
+    b: &'a [u8],
+    p: usize,
+}
+
+impl<'a> Cur<'a> {
+    fn u8(&mut self) -> u8 {
+        let v = self.b[self.p];
+        self.p += 1;
+        v
+    }
+    fn u16(&mut self) -> u16 {
+        let v = u16::from_le_bytes([self.b[self.p], self.b[self.p + 1]]);
+        self.p += 2;
+        v
+    }
+    fn u32(&mut self) -> u32 {
+        let v = u32::from_le_bytes([
+            self.b[self.p],
+            self.b[self.p + 1],
+            self.b[self.p + 2],
+            self.b[self.p + 3],
+        ]);
+        self.p += 4;
+        v
+    }
+    fn bytes(&mut self, n: usize) -> &'a [u8] {
+        let s = &self.b[self.p..self.p + n];
+        self.p += n;
+        s
+    }
+}
+
+fn read_vec_u32(c: &mut Cur, n: usize) -> Vec<u32> {
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        v.push(c.u32());
+    }
+    v
+}
+fn read_vec_u16(c: &mut Cur, n: usize) -> Vec<u16> {
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        v.push(c.u16());
+    }
+    v
+}
+
+fn parse_dict(data: &[u8]) -> Result<Dict, String> {
+    if data.len() < 8 || &data[..4] != b"PIME" {
+        return Err("bad magic".into());
+    }
+    let mut c = Cur { b: data, p: 4 };
+    let _ver = c.u16();
+    let _flags = c.u16();
+
+    let n_syl = c.u32() as usize;
+    let mut syll = Vec::with_capacity(n_syl);
+    for _ in 0..n_syl {
+        let len = c.u8() as usize;
+        syll.push(String::from_utf8_lossy(c.bytes(len)).into_owned());
+    }
+
+    let n_nodes = c.u32() as usize;
+    let child_first = read_vec_u32(&mut c, n_nodes);
+    let child_count = read_vec_u16(&mut c, n_nodes);
+    let post_first = read_vec_u32(&mut c, n_nodes);
+    let post_count = read_vec_u16(&mut c, n_nodes);
+    let max_freq = read_vec_u32(&mut c, n_nodes);
+
+    let tc = c.u32() as usize;
+    let child_syl = read_vec_u16(&mut c, tc);
+    let child_node = read_vec_u32(&mut c, tc);
+
+    let tp = c.u32() as usize;
+    let mut posts = Vec::with_capacity(tp);
+    for _ in 0..tp {
+        let word_off = c.u32();
+        let word_len = c.u16();
+        let freq = c.u32();
+        let word_id = c.u32();
+        let flags = c.u8();
+        posts.push(Posting { word_off, word_len, freq, word_id, flags });
+    }
+
+    let pool_n = c.u32() as usize;
+    let pool = c.bytes(pool_n).to_vec();
+
+    let w = c.u32() as usize;
+    let word_freq = read_vec_u32(&mut c, w);
+
+    let np = c.u32() as usize;
+    let mut bi_prev_id = Vec::with_capacity(np);
+    let mut bi_prev_total = Vec::with_capacity(np);
+    let mut bi_first = Vec::with_capacity(np);
+    let mut bi_pairs = Vec::new();
+    for _ in 0..np {
+        bi_prev_id.push(c.u32());
+        bi_prev_total.push(c.u32());
+        bi_first.push(bi_pairs.len() as u32);
+        let npr = c.u32() as usize;
+        for _ in 0..npr {
+            let nid = c.u32();
+            let cnt = c.u32();
+            bi_pairs.push((nid, cnt));
+        }
+    }
+
+    Ok(Dict {
+        syll,
+        child_first,
+        child_count,
+        post_first,
+        post_count,
+        max_freq,
+        child_syl,
+        child_node,
+        posts,
+        pool,
+        word_freq,
+        bi_prev_id,
+        bi_prev_total,
+        bi_first,
+        bi_pairs,
+    })
+}
+
+impl Dict {
+    /// Merge `ext` on top of `base`. Extension word ids and word-pool offsets
+    /// are remapped to continue after the base, so base ids are unchanged.
+    fn merge(base: Dict, ext: Dict) -> Dict {
+        let base_wc = base.word_freq.len() as u32;
+        let base_pool = base.pool.len() as u32;
+
+        // 1. unified syllable table; map ext syllable id -> unified id
+        let mut syll = base.syll.clone();
+        let mut ext_syl_map = vec![0u16; ext.syll.len()];
+        for (i, s) in ext.syll.iter().enumerate() {
+            match syll.iter().position(|x| x == s) {
+                Some(p) => ext_syl_map[i] = p as u16,
+                None => {
+                    ext_syl_map[i] = syll.len() as u16;
+                    syll.push(s.clone());
+                }
+            }
+        }
+
+        // 2. merge tries (BFS, builds the CSR arrays directly)
+        let (child_first, child_count, post_first, post_count, child_syl, child_node, posts) =
+            merge_trie(&base, &ext, &ext_syl_map, base_pool, base_wc);
+        let n_nodes = child_first.len();
+
+        // 3. max_freq (reverse BFS: max of postings and children)
+        let mut max_freq = vec![0u32; n_nodes];
+        for i in (0..n_nodes).rev() {
+            let mut m = 0u32;
+            let a = post_first[i] as usize;
+            let n = post_count[i] as usize;
+            for k in a..a + n {
+                m = m.max(posts[k].freq);
+            }
+            let ca = child_first[i] as usize;
+            let cn = child_count[i] as usize;
+            for k in ca..ca + cn {
+                m = m.max(max_freq[child_node[k] as usize]);
+            }
+            max_freq[i] = m;
+        }
+
+        // 4. word pool + unigram freq
+        let mut pool = base.pool.clone();
+        pool.extend_from_slice(&ext.pool);
+        let mut word_freq = base.word_freq.clone();
+        word_freq.extend_from_slice(&ext.word_freq);
+
+        // 5. bigram
+        let (bi_prev_id, bi_prev_total, bi_first, bi_pairs) =
+            merge_bigram(&base, &ext, base_wc);
+
+        Dict {
+            syll,
+            child_first,
+            child_count,
+            post_first,
+            post_count,
+            max_freq,
+            child_syl,
+            child_node,
+            posts,
+            pool,
+            word_freq,
+            bi_prev_id,
+            bi_prev_total,
+            bi_first,
+            bi_pairs,
+        }
+    }
+}
+
+/// Union two CSR tries. `(None, None)` nodes never occur because the root is
+/// always present in both; a node is `None` only when it exists in one dict.
+fn merge_trie(
+    base: &Dict,
+    ext: &Dict,
+    ext_syl_map: &[u16],
+    base_pool: u32,
+    base_wc: u32,
+) -> (Vec<u32>, Vec<u16>, Vec<u32>, Vec<u16>, Vec<u16>, Vec<u32>, Vec<Posting>) {
+    use std::collections::{BTreeMap, VecDeque};
+
+    let mut child_first: Vec<u32> = Vec::new();
+    let mut child_count: Vec<u16> = Vec::new();
+    let mut post_first: Vec<u32> = Vec::new();
+    let mut post_count: Vec<u16> = Vec::new();
+    let mut child_syl: Vec<u16> = Vec::new();
+    let mut child_node: Vec<u32> = Vec::new();
+    let mut posts: Vec<Posting> = Vec::new();
+
+    let mut queue: VecDeque<(Option<u32>, Option<u32>)> = VecDeque::new();
+    queue.push_back((Some(0), Some(0)));
+
+    let mut nodes_processed = 0usize;
+    while let Some((bn, en)) = queue.pop_front() {
+        // union of child edges (unified syllable id -> (base child, ext child))
+        let mut edges: BTreeMap<u16, (Option<u32>, Option<u32>)> = BTreeMap::new();
+        if let Some(n) = bn {
+            let a = base.child_first[n as usize] as usize;
+            let c = base.child_count[n as usize] as usize;
+            for k in a..a + c {
+                edges
+                    .entry(base.child_syl[k])
+                    .or_insert((None, None))
+                    .0 = Some(base.child_node[k]);
+            }
+        }
+        if let Some(n) = en {
+            let a = ext.child_first[n as usize] as usize;
+            let c = ext.child_count[n as usize] as usize;
+            for k in a..a + c {
+                let u = ext_syl_map[ext.child_syl[k] as usize];
+                edges
+                    .entry(u)
+                    .or_insert((None, None))
+                    .1 = Some(ext.child_node[k]);
+            }
+        }
+
+        child_first.push(child_syl.len() as u32);
+        child_count.push(edges.len() as u16);
+        for (syl, (b, e)) in edges {
+            child_syl.push(syl);
+            // BFS: children of this node get indices after every node already
+            // enqueued; nodes_processed is this node's index.
+            child_node.push((nodes_processed + 1 + queue.len()) as u32);
+            queue.push_back((b, e));
+        }
+
+        // postings: base (unchanged) + ext (remapped)
+        post_first.push(posts.len() as u32);
+        let mut np: Vec<Posting> = Vec::new();
+        if let Some(n) = bn {
+            let a = base.post_first[n as usize] as usize;
+            let c = base.post_count[n as usize] as usize;
+            np.extend_from_slice(&base.posts[a..a + c]);
+        }
+        if let Some(n) = en {
+            let a = ext.post_first[n as usize] as usize;
+            let c = ext.post_count[n as usize] as usize;
+            for p in &ext.posts[a..a + c] {
+                np.push(Posting {
+                    word_off: base_pool + p.word_off,
+                    word_len: p.word_len,
+                    freq: p.freq,
+                    word_id: base_wc + p.word_id,
+                    flags: p.flags,
+                });
+            }
+        }
+        np.sort_by_key(|p| std::cmp::Reverse(p.freq));
+        post_count.push(np.len() as u16);
+        posts.extend(np);
+
+        nodes_processed += 1;
+    }
+
+    (
+        child_first,
+        child_count,
+        post_first,
+        post_count,
+        child_syl,
+        child_node,
+        posts,
+    )
+}
+
+fn merge_bigram(
+    base: &Dict,
+    ext: &Dict,
+    base_wc: u32,
+) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<(u32, u32)>) {
+    // Fast path: extension has no bigram (the common case when built without
+    // a corpus) — base bigram is already valid because base ids are unchanged.
+    if ext.bi_prev_id.is_empty() {
+        return (
+            base.bi_prev_id.clone(),
+            base.bi_prev_total.clone(),
+            base.bi_first.clone(),
+            base.bi_pairs.clone(),
+        );
+    }
+
+    // Full merge: collect (prev, next, cnt), sort, group by prev.
+    let mut triples: Vec<(u32, u32, u32)> = Vec::new();
+    let collect = |d: &Dict, id_off: u32, out: &mut Vec<(u32, u32, u32)>| {
+        for i in 0..d.bi_prev_id.len() {
+            let prev = id_off + d.bi_prev_id[i];
+            let a = d.bi_first[i] as usize;
+            let b = if i + 1 < d.bi_first.len() {
+                d.bi_first[i + 1] as usize
+            } else {
+                d.bi_pairs.len()
+            };
+            for k in a..b {
+                out.push((prev, id_off + d.bi_pairs[k].0, d.bi_pairs[k].1));
+            }
+        }
+    };
+    collect(base, 0, &mut triples);
+    collect(ext, base_wc, &mut triples);
+    triples.sort_unstable();
+
+    let mut bi_prev_id = Vec::new();
+    let mut bi_prev_total = Vec::new();
+    let mut bi_first = Vec::new();
+    let mut bi_pairs = Vec::new();
+    for (prev, nxt, cnt) in triples {
+        if bi_prev_id.last() != Some(&prev) {
+            bi_prev_id.push(prev);
+            bi_first.push(bi_pairs.len() as u32);
+            bi_prev_total.push(0);
+        }
+        *bi_prev_total.last_mut().unwrap() += cnt;
+        bi_pairs.push((nxt, cnt));
+    }
+
+    (bi_prev_id, bi_prev_total, bi_first, bi_pairs)
+}
+// 注：部分内容可能由AI生成

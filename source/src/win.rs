@@ -1,0 +1,986 @@
+// win.rs — Windows frontend: low-level keyboard hook, candidate window,
+// unicode commit via SendInput, tray icon. All offline, zero network.
+//
+// Built against windows-sys 0.52 (isize handle types).
+
+#![cfg(windows)]
+
+use crate::engine::{Engine, Item};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
+    FillRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, ValidateRect, DT_NOPREFIX,
+    DT_SINGLELINE, HBRUSH, HDC, HFONT,
+};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD,
+    KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+};
+use windows_sys::Win32::UI::Input::Ime::{
+    ImmGetContext, ImmGetOpenStatus, ImmReleaseContext, ImmSetOpenStatus,
+};
+use windows_sys::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetDlgItem, GetForegroundWindow, GetMessageW,
+    GetWindowThreadProcessId, MoveWindow, SetDlgItemTextW, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
+    ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GUITHREADINFO, HHOOK, HMENU, HWND_TOPMOST,
+    IDC_ARROW, IDI_APPLICATION, LLKHF_INJECTED, MSG, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+    WM_RBUTTONDOWN, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_PAINT, WNDCLASSW, WS_CHILD,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VSCROLL,
+};
+
+// ---------------------------------------------------------------------------
+// state
+
+struct State {
+    enabled: bool,
+    buffer: Vec<u8>, // lowercase letters
+    items: Vec<Item>,
+    page: usize,
+    quote_open: bool,
+    commits_since_save: u32,
+}
+
+struct App {
+    engine: Engine,
+    state: State,
+    hwnd: HWND,
+    dict_dir: PathBuf,
+}
+
+static APP: Mutex<Option<App>> = Mutex::new(None);
+static SENDING: AtomicBool = AtomicBool::new(false);
+static DEBUG: AtomicBool = AtomicBool::new(false);
+static DBG_HWND: AtomicUsize = AtomicUsize::new(0);
+static DBG_LOG: Mutex<String> = Mutex::new(String::new());
+static DBG_LOG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+static TASKBAR_CREATED: AtomicUsize = AtomicUsize::new(0);
+
+const MENU_DEBUG: isize = 1003;
+const WM_APP_LOG: u32 = WM_APP + 3;
+const HOTKEY_DEBUG: i32 = 1;
+const DBG_CAP_CHARS: usize = 120_000;
+
+fn debug_on() -> bool {
+    DEBUG.load(Ordering::Relaxed)
+}
+
+/// Append one line to the debug pane + debug.log. No-op when debug is off.
+fn debug_log(line: String) {
+    if !debug_on() {
+        return;
+    }
+    let stamped = format!("[{:?}] {}\r\n", std::time::SystemTime::now(), line);
+    {
+        let mut buf = DBG_LOG.lock().unwrap();
+        buf.push_str(&stamped);
+        if buf.len() > DBG_CAP_CHARS {
+            let cut = buf.len() - DBG_CAP_CHARS;
+            let pos = buf[cut..].find('\n').map(|p| cut + p + 1).unwrap_or(cut);
+            buf.drain(..pos);
+        }
+        let snapshot = buf.clone();
+        let hwnd = DBG_HWND.load(Ordering::Relaxed) as HWND;
+        drop(buf);
+        if hwnd != 0 {
+            unsafe {
+                SetDlgItemTextW(hwnd, 1, to_wide_null(&snapshot).as_ptr());
+            }
+        }
+    }
+    if let Ok(Some(p)) = DBG_LOG_PATH.lock().map(|g| g.clone()) {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+            let _ = f.write_all(stamped.as_bytes());
+        }
+    }
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+/// While PinyinIME is in Chinese mode, force the foreground thread's system
+/// IME (e.g. Microsoft Pinyin) into English/closed state so the two don't
+/// fight over the same keystrokes. No-op when the IME is already closed.
+unsafe fn ensure_ime_english() {
+    let fg = GetForegroundWindow();
+    if fg == 0 {
+        return;
+    }
+    let himc = ImmGetContext(fg);
+    if himc == 0 {
+        return;
+    }
+    if ImmGetOpenStatus(himc) != 0 {
+        ImmSetOpenStatus(himc, 0); // close IME -> English (alphanumeric)
+    }
+    ImmReleaseContext(fg, himc);
+}
+
+// standard values not exported by windows-sys 0.52 under these names
+const MOD_ALT: u32 = 0x1;
+const MOD_CONTROL: u32 = 0x2;
+const MF_CHECKED: u32 = 0x8;
+
+const WM_APP_UPDATE: u32 = WM_APP + 1;
+const WM_APP_TRAY: u32 = WM_APP + 2;
+const ID_TRAY: u32 = 1;
+const MENU_TOGGLE: isize = 1001;
+const MENU_EXIT: isize = 1002;
+const TIMER_SAVE: usize = 7;
+
+const PAGE_SIZE: usize = 9;
+const MAX_ITEMS: usize = 45;
+
+fn punct_char(vk: u32, shift: bool, quote_open: &mut bool) -> Option<Vec<u16>> {
+    let ch = match (vk, shift) {
+        (0xBC, false) => '，', // ,
+        (0xBE, false) => '。', // .
+        (0xBA, false) => '；', // ;
+        (0xBA, true) => '：',  // :
+        (0xBF, true) => '？',  // ? (shift+/)
+        (0x31, true) => '！',  // !
+        (0xDE, false) => {
+            let c = if *quote_open { '’' } else { '‘' };
+            *quote_open = !*quote_open;
+            c
+        }
+        (0xDE, true) => {
+            let c = if *quote_open { '”' } else { '“' };
+            *quote_open = !*quote_open;
+            c
+        }
+        _ => return None,
+    };
+    Some(vec![ch as u16])
+}
+
+// ---------------------------------------------------------------------------
+// entry
+
+pub fn run() {
+    unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(std::ptr::null());
+
+        let exe = exe_path();
+        let dir = exe.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf();
+        // dict/pinyin.bin is the always-loaded default; data/pinyin.bin is an
+        // optional extension merged on top (checked first, loaded only if present).
+        let dict_path = dir.join("dict").join("pinyin.bin");
+        let ext_path = dir.join("data").join("pinyin.bin");
+        let engine = match Engine::load_with_ext(&dict_path, &ext_path) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("FATAL: cannot load dict {:?}: {}", dict_path, e);
+                MessageBoxSimple("词典 dict/pinyin.bin 加载失败");
+                return;
+            }
+        };
+
+        let mut app = App {
+            engine,
+            state: State {
+                enabled: true,
+                buffer: Vec::new(),
+                items: Vec::new(),
+                page: 0,
+                quote_open: false,
+                commits_since_save: 0,
+            },
+            hwnd: 0,
+            dict_dir: dir.clone(),
+        };
+        app.engine.load_user_model(
+            &dir.join("user_uni.txt"),
+            &dir.join("user_bi.txt"),
+            &dir.join("user_gate.txt"),
+        );
+
+        let class_name: Vec<u16> = "PinyinIME_Cand\0".encode_utf16().collect();
+        let mut wc: WNDCLASSW = std::mem::zeroed();
+        wc.lpfnWndProc = Some(wnd_proc);
+        wc.hInstance = hinst;
+        wc.lpszClassName = class_name.as_ptr();
+        wc.hCursor = wm::LoadCursorW(0, IDC_ARROW);
+        wc.hIcon = wm::LoadIconW(0, IDI_APPLICATION);
+        wm::RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as u32,
+            class_name.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP as u32,
+            0,
+            0,
+            440,
+            120,
+            0,
+            0 as HMENU,
+            hinst,
+            std::ptr::null(),
+        );
+        if hwnd == 0 {
+            MessageBoxSimple("候选窗口创建失败，无法显示托盘图标");
+            return;
+        }
+        app.hwnd = hwnd;
+
+        // Register the "TaskbarCreated" message so we can re-add the icon
+        // after Explorer restarts (or if it wasn't ready at startup).
+        let taskbar_created: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+        TASKBAR_CREATED.store(wm::RegisterWindowMessageW(taskbar_created.as_ptr()) as usize, Ordering::SeqCst);
+
+        *APP.lock().unwrap() = Some(app);
+
+        {
+            let p = dir.join("debug.log");
+            *DBG_LOG_PATH.lock().unwrap() = Some(p);
+        }
+
+        add_tray_icon(hwnd);
+        unsafe {
+            RegisterHotKey(hwnd, HOTKEY_DEBUG, (MOD_CONTROL | MOD_ALT) as u32, 0x44); // Ctrl+Alt+D
+        }
+
+        let hook: HHOOK = wm::SetWindowsHookExW(wm::WH_KEYBOARD_LL as i32, Some(keybd_proc), hinst, 0);
+        if hook == 0 {
+            eprintln!("FATAL: SetWindowsHookExW failed");
+            return;
+        }
+
+        SetTimer(hwnd, TIMER_SAVE, 30_000, None);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        UnhookWindowsHookEx(hook);
+        remove_tray_icon(hwnd);
+
+        let guard = APP.lock().unwrap();
+        if let Some(app) = guard.as_ref() {
+            app.engine.save_user_model(
+                &app.dict_dir.join("user_uni.txt"),
+                &app.dict_dir.join("user_bi.txt"),
+                &app.dict_dir.join("user_gate.txt"),
+            );
+        }
+    }
+}
+
+unsafe fn MessageBoxSimple(text: &str) {
+    let mut t: Vec<u16> = text.encode_utf16().collect();
+    t.push(0);
+    let mut cap: Vec<u16> = "PinyinIME\0".encode_utf16().collect();
+    wm::MessageBoxW(0, t.as_ptr(), cap.as_mut_ptr(), 0);
+}
+
+fn exe_path() -> PathBuf {
+    unsafe {
+        let mut buf = [0u16; 1024];
+        let n = GetModuleFileNameW(0 as HINSTANCE, buf.as_mut_ptr(), buf.len() as u32) as usize;
+        String::from_utf16_lossy(&buf[..n]).into()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tray
+
+unsafe fn add_tray_icon(hwnd: HWND) {
+    if hwnd == 0 {
+        eprintln!("tray: invalid window handle, cannot add icon");
+        return;
+    }
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    // cbSize MUST be set: without it Shell_NotifyIconW may fail and the
+    // icon never appears (this was the bug — it was left as 0).
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = ID_TRAY;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_APP_TRAY;
+    nid.hIcon = wm::LoadIconW(0, IDI_APPLICATION);
+    let tip: Vec<u16> = "拼音IME - Shift切换中英\0".encode_utf16().collect();
+    let (a, _) = nid.szTip.split_at_mut(tip.len());
+    a.copy_from_slice(&tip);
+    // At logon / right after Explorer restarts the taskbar may not be ready;
+    // retry a few times before giving up.
+    let mut added = false;
+    for _ in 0..10 {
+        if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+            added = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    if !added {
+        eprintln!("tray: Shell_NotifyIconW(NIM_ADD) failed");
+    }
+}
+
+unsafe fn remove_tray_icon(hwnd: HWND) {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.hWnd = hwnd;
+    nid.uID = ID_TRAY;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+// ---------------------------------------------------------------------------
+// candidate window
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps: windows_sys::Win32::Graphics::Gdi::PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            paint_candidates(hdc, &ps.rcPaint);
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_APP_UPDATE => {
+            update_window_position(hwnd);
+            let show = {
+                let guard = APP.lock().unwrap();
+                match guard.as_ref() {
+                    Some(app) => app.state.enabled && !app.state.buffer.is_empty(),
+                    None => false,
+                }
+            };
+            ShowWindow(hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            InvalidateRect(hwnd, std::ptr::null(), 1);
+            0
+        }
+        WM_APP_TRAY => {
+            let msg_id = lparam as u32 & 0xFFFF;
+            if msg_id == WM_RBUTTONDOWN {
+                show_tray_menu(hwnd);
+            }
+            0
+        }
+        WM_COMMAND => {
+            let id = (wparam & 0xFFFF) as isize;
+            if id == MENU_TOGGLE {
+                toggle_enabled();
+            } else if id == MENU_DEBUG {
+                toggle_debug();
+            } else if id == MENU_EXIT {
+                debug_log("exit requested".into());
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_HOTKEY => {
+            if wparam == HOTKEY_DEBUG as usize {
+                toggle_debug();
+            }
+            0
+        }
+        WM_APP_LOG => {
+            let snapshot = DBG_LOG.lock().unwrap().clone();
+            SetDlgItemTextW(hwnd, 1, to_wide_null(&snapshot).as_ptr());
+            0
+        }
+        WM_SIZE => {
+            let w = (lparam & 0xFFFF) as i32;
+            let h = ((lparam >> 16) & 0xFFFF) as i32;
+            wm::MoveWindow(
+                GetDlgItem(hwnd, 1),
+                0,
+                0,
+                w,
+                h,
+                1,
+            );
+            0
+        }
+        WM_TIMER => {
+            if wparam == TIMER_SAVE {
+                let mut guard = APP.lock().unwrap();
+                if let Some(app) = guard.as_mut() {
+                    if app.state.commits_since_save > 0 {
+                        app.engine.save_user_model(
+                            &app.dict_dir.join("user_uni.txt"),
+                            &app.dict_dir.join("user_bi.txt"),
+                            &app.dict_dir.join("user_gate.txt"),
+                        );
+                        app.state.commits_since_save = 0;
+                    }
+                }
+            }
+            0
+        }
+        WM_DESTROY => {
+            let guard = APP.lock().unwrap();
+            if let Some(app) = guard.as_ref() {
+                app.engine.save_user_model(
+                    &app.dict_dir.join("user_uni.txt"),
+                    &app.dict_dir.join("user_bi.txt"),
+                    &app.dict_dir.join("user_gate.txt"),
+                );
+            }
+            wm::PostQuitMessage(0);
+            0
+        }
+        _ if msg as usize == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+            // Explorer restarted: the old icon is gone, re-add it.
+            add_tray_icon(hwnd);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn show_tray_menu(hwnd: HWND) {
+    let menu = CreatePopupMenu();
+    let enabled = APP.lock().unwrap().as_ref().unwrap().state.enabled;
+    let dbg = debug_on();
+    let t0: Vec<u16> = "调试模式\0".encode_utf16().collect();
+    let t1: Vec<u16> = if enabled { "关闭中文输入\0" } else { "开启中文输入\0" }.encode_utf16().collect();
+    let t2: Vec<u16> = "退出\0".encode_utf16().collect();
+    AppendMenuW(menu, MF_CHECKED * dbg as u32, MENU_DEBUG as usize, t0.as_ptr());
+    AppendMenuW(menu, 0, MENU_TOGGLE as usize, t1.as_ptr());
+    AppendMenuW(menu, 0, MENU_EXIT as usize, t2.as_ptr());
+    let mut pt: POINT = std::mem::zeroed();
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(menu, 0x0080 | 0x0002, pt.x, pt.y, 0, hwnd, std::ptr::null());
+    DestroyMenu(menu);
+}
+
+fn toggle_debug() {
+    let now = !debug_on();
+    DEBUG.store(now, Ordering::SeqCst);
+    if now {
+        ensure_debug_window();
+        debug_log("=== debug mode ON ===".into());
+        if let Some(app) = APP.lock().unwrap().as_ref() {
+            let w = app.engine.gate_weights();
+            debug_log(format!(
+                "gate weights: ctx={:.4} len={:.4} user={:.4} repeat={:.4}",
+                w[0], w[1], w[2], w[3]
+            ));
+        }
+    } else {
+        debug_log("=== debug mode OFF ===".into());
+        let hwnd = DBG_HWND.load(Ordering::Relaxed) as HWND;
+        if hwnd != 0 {
+            unsafe { ShowWindow(hwnd, SW_HIDE) };
+        }
+    }
+}
+
+fn ensure_debug_window() {
+    use std::sync::atomic::AtomicBool;
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    if DBG_HWND.load(Ordering::Relaxed) != 0 {
+        unsafe { ShowWindow(DBG_HWND.load(Ordering::Relaxed) as HWND, 5) }; // SW_SHOW
+        return;
+    }
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let cls: Vec<u16> = "PinyinIME_Debug\0".encode_utf16().collect();
+        if !REGISTERED.swap(true, Ordering::SeqCst) {
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(debug_wnd_proc);
+            wc.hInstance = hinst;
+            wc.lpszClassName = cls.as_ptr();
+            wc.hCursor = wm::LoadCursorW(0, IDC_ARROW);
+            wm::RegisterClassW(&wc);
+        }
+        let title: Vec<u16> = "拼音IME 调试\0".encode_utf16().collect();
+        let hwnd = CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            title.as_ptr(),
+            (wm::WS_OVERLAPPEDWINDOW | WS_VSCROLL) as u32,
+            100,
+            100,
+            720,
+            520,
+            0,
+            0 as HMENU,
+            hinst,
+            std::ptr::null(),
+        );
+        let edit = CreateWindowExW(
+            0,
+            to_wide_null("EDIT\0").as_ptr(),
+            std::ptr::null(),
+            ((WS_CHILD | windows_sys::Win32::UI::WindowsAndMessaging::WS_VISIBLE) as u32
+                | ES_MULTILINE as u32
+                | ES_AUTOVSCROLL as u32
+                | ES_READONLY as u32),
+            0,
+            0,
+            700,
+            480,
+            hwnd,
+            1 as HMENU,
+            hinst,
+            std::ptr::null(),
+        );
+        // monospace font
+        let hfont: HFONT = CreateFontW(
+            -14, 0, 0, 0, 400, 0u32, 0u32, 0u32, 1u32, 0u32, 0u32, 0u32, 0u32,
+            {
+                const FACE: &[u16] = &[
+                    0x0043, 0x006F, 0x006E, 0x0073, 0x006F, 0x006C, 0x0061, 0x0073, 0x0000,
+                ]; // "Consolas"
+                FACE.as_ptr()
+            },
+        );
+        wm::SendMessageW(edit, 0x0030 /* WM_SETFONT */, hfont as usize, 1);
+        DBG_HWND.store(hwnd as usize, Ordering::SeqCst);
+        ShowWindow(hwnd, 5); // SW_SHOW
+    }
+}
+
+unsafe extern "system" fn debug_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_SIZE => {
+            let w = (lparam & 0xFFFF) as i32;
+            let h = ((lparam >> 16) & 0xFFFF) as i32;
+            MoveWindow(GetDlgItem(hwnd, 1), 0, 0, w, h, 1);
+            0
+        }
+        WM_DESTROY => 0,
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn toggle_enabled() {
+    let mut guard = APP.lock().unwrap();
+    if let Some(app) = guard.as_mut() {
+        app.state.enabled = !app.state.enabled;
+        app.state.buffer.clear();
+        app.state.items.clear();
+        let now_enabled = app.state.enabled;
+        let hwnd = app.hwnd;
+        drop(guard);
+        if now_enabled {
+            unsafe { ensure_ime_english(); }
+        }
+        unsafe {
+            wm::PostMessageW(hwnd, WM_APP_UPDATE, 0, 0);
+        }
+    }
+}
+
+unsafe fn update_window_position(hwnd: HWND) {
+    let mut gti: GUITHREADINFO = std::mem::zeroed();
+    gti.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    let fg = GetForegroundWindow();
+    let mut pid: u32 = 0;
+    let tid = GetWindowThreadProcessId(fg, &mut pid);
+    let mut x = 0i32;
+    let mut y = 0i32;
+    let ok = tid != 0 && wm::GetGUIThreadInfo(tid, &mut gti) != 0 && gti.hwndCaret != 0;
+    if ok {
+        let mut pt = POINT { x: gti.rcCaret.left, y: gti.rcCaret.bottom };
+        ClientToScreen(gti.hwndCaret, &mut pt);
+        x = pt.x;
+        y = pt.y;
+    } else {
+        let mut pt: POINT = std::mem::zeroed();
+        GetCursorPos(&mut pt);
+        x = pt.x;
+        y = pt.y + 24;
+    }
+    SetWindowPos(hwnd, HWND_TOPMOST, x, y + 4, 0, 0, (SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW) as u32);
+}
+
+unsafe fn paint_candidates(hdc: HDC, rc: &RECT) {
+    let guard = APP.lock().unwrap();
+    let app = match guard.as_ref() {
+        Some(a) => a,
+        None => {
+            ValidateRect(hdc, std::ptr::null());
+            return;
+        }
+    };
+    let st = &app.state;
+
+    let brush: HBRUSH = CreateSolidBrush(0x00FAF9F6);
+    FillRect(hdc, rc, brush);
+    DeleteObject(brush);
+
+    let mut y = 4i32;
+    // line 1: composition + page info
+    {
+        let mut line: Vec<u16> = Vec::new();
+        for b in &st.buffer {
+            line.push(*b as u16);
+        }
+        line.push(' ' as u16);
+        let total_pages = if st.items.is_empty() {
+            1
+        } else {
+            st.items.len().div_ceil(PAGE_SIZE)
+        };
+        line.extend(format!("[{}/{}]", st.page + 1, total_pages).encode_utf16());
+        line.push(0);
+        text_out(hdc, 8, y, &line, 0xFF7A3B, 15, true);
+    }
+    y += 26;
+    if st.items.is_empty() {
+        let s: Vec<u16> = "(空格或数字上屏  回车=英文  Esc=取消)\0".encode_utf16().collect();
+        text_out(hdc, 8, y, &s, 0x666666, 14, false);
+    } else {
+        let start = st.page * PAGE_SIZE;
+        for (i, item) in st.items.iter().skip(start).take(PAGE_SIZE).enumerate() {
+            let mut s: Vec<u16> = Vec::new();
+            s.push((b'1' + i as u8) as u16);
+            s.push('.' as u16);
+            s.push(' ' as u16);
+            s.extend_from_slice(&item.text_u16);
+            s.push(0);
+            let color = if i == 0 { 0x000000 } else { 0x333333 };
+            text_out(hdc, 8, y, &s, color, 15, i == 0);
+            y += 22;
+        }
+    }
+}
+
+unsafe fn text_out(hdc: HDC, x: i32, y: i32, s: &[u16], color_bgr: u32, h: i32, bold: bool) {
+    let weight = if bold { 700 } else { 400 };
+    let hfont: HFONT = CreateFontW(
+        -h,
+        0,
+        0,
+        0,
+        weight,
+        0u32,
+        0u32,
+        0u32,
+        1u32, // DEFAULT_CHARSET
+        0,
+        0,
+        0,
+        0,
+        {
+            const FACE: &[u16] = &[0x004D, 0x0069, 0x0063, 0x0072, 0x006F, 0x0073, 0x006F, 0x0066, 0x0074, 0x0020, 0x0059, 0x0061, 0x0048, 0x0065, 0x0069, 0x0000]; // "Microsoft YaHei"
+            FACE.as_ptr()
+        },
+    );
+    let old = SelectObject(hdc, hfont);
+    SetTextColor(hdc, color_bgr);
+    SetBkMode(hdc, 1); // TRANSPARENT
+    let mut rc = RECT { left: x, top: y, right: x + 620, bottom: y + h + 8 };
+    DrawTextW(hdc, s.as_ptr(), (s.len() - 1) as i32, &mut rc, (DT_SINGLELINE | DT_NOPREFIX) as u32);
+    SelectObject(hdc, old);
+    DeleteObject(hfont);
+}
+
+// ---------------------------------------------------------------------------
+// keyboard hook
+
+#[repr(C)]
+struct KBDLLHOOKSTRUCT {
+    vk_code: u32,
+    scan_code: u32,
+    flags: u32,
+    time: u32,
+    extra_info: usize,
+}
+
+unsafe extern "system" fn keybd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if ncode >= 0 && !SENDING.load(Ordering::SeqCst) {
+        let kbd = &*(lparam as *const KBDLLHOOKSTRUCT);
+        if kbd.flags & LLKHF_INJECTED as u32 == 0 {
+            let is_down = wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize;
+            let is_up = wparam == WM_KEYUP as usize || wparam == WM_SYSKEYUP as usize;
+            if handle_key(kbd.vk_code, is_down, is_up) == KeyAction::Swallow {
+                return 1;
+            }
+        }
+    }
+    wm::CallNextHookEx(0, ncode, wparam, lparam)
+}
+
+#[derive(PartialEq, Debug)]
+enum KeyAction {
+    Swallow,
+    Pass,
+}
+
+fn handle_key(vk: u32, is_down: bool, is_up: bool) -> KeyAction {
+    let t0 = std::time::Instant::now();
+    let (action, buf_len, enabled) = handle_key_inner(vk, is_down, is_up);
+    if debug_on() && is_down {
+        let mode = if enabled { "CN" } else { "EN" };
+        debug_log(format!(
+            "key vk=0x{:02X} {} -> {:?} | {} buf={}",
+            vk,
+            if is_up { "up" } else { "down" },
+            action,
+            mode,
+            buf_len
+        ));
+        let _ = t0;
+    }
+    action
+}
+
+fn handle_key_inner(vk: u32, is_down: bool, is_up: bool) -> (KeyAction, usize, bool) {
+    let mut guard = APP.lock().unwrap();
+    let app = match guard.as_mut() {
+        Some(a) => a,
+        None => return (KeyAction::Pass, 0, false),
+    };
+
+    let ctrl = unsafe { GetAsyncKeyState(0x11) as u16 & 0x8000 != 0 };
+    let shift = unsafe { GetAsyncKeyState(0x10) as u16 & 0x8000 != 0 };
+
+    let st = &mut app.state;
+
+    // Ctrl+Space toggle works in every mode
+    if is_down && vk == 0x20 && ctrl {
+        st.enabled = !st.enabled;
+        st.buffer.clear();
+        st.items.clear();
+        if st.enabled {
+            unsafe { ensure_ime_english(); }
+        }
+        debug_log(format!("toggle EN/CN -> {}", if st.enabled { "CN" } else { "EN" }));
+        unsafe { wm::PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0) };
+        return (KeyAction::Swallow, 0, st.enabled);
+    }
+
+    if !st.enabled {
+        return (KeyAction::Pass, 0, false);
+    }
+
+    // Chinese mode is active: keep the system IME out of the way.
+    unsafe { ensure_ime_english(); }
+
+    // letters
+    if (0x41..=0x5A).contains(&vk) {
+        if !is_down || ctrl {
+            return (if st.buffer.is_empty() { KeyAction::Pass } else { KeyAction::Swallow }, st.buffer.len(), true);
+        }
+        st.buffer.push((vk - 0x41 + b'a' as u32) as u8);
+        refresh_candidates(&app.engine, st);
+        unsafe { wm::PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0) };
+        return (KeyAction::Swallow, st.buffer.len(), true);
+    }
+
+    if st.buffer.is_empty() {
+        if is_down && !ctrl {
+            if let Some(chars) = punct_char(vk, shift, &mut st.quote_open) {
+                send_chars(&chars);
+                debug_log(format!("punct direct: {}", String::from_utf16_lossy(&chars)));
+                return (KeyAction::Swallow, 0, true);
+            }
+        }
+        return (KeyAction::Pass, 0, true);
+    }
+
+    // ---- composing ----
+    match vk {
+        0x08 => {
+            // backspace
+            if is_down {
+                st.buffer.pop();
+                refresh_candidates(&app.engine, st);
+                unsafe { wm::PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0) };
+            }
+            (KeyAction::Swallow, st.buffer.len(), true)
+        }
+        0x0D => {
+            // enter: commit raw letters as-is
+            if is_down {
+                let raw: Vec<u16> = st.buffer.iter().map(|&b| b as u16).collect();
+                debug_log(format!("commit raw english: {}", String::from_utf16_lossy(&raw)));
+                send_chars(&raw);
+                clear(st);
+                unsafe { wm::PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0) };
+            }
+            (KeyAction::Swallow, 0, true)
+        }
+        0x1B => {
+            if is_down {
+                debug_log("cancel composition".into());
+                clear(st);
+                unsafe { wm::PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0) };
+            }
+            (KeyAction::Swallow, 0, true)
+        }
+        0x20 => {
+            if is_down {
+                commit_at(&mut app.engine, st, 0);
+                unsafe { wm::PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0) };
+            }
+            (KeyAction::Swallow, 0, true)
+        }
+        0x30..=0x39 if !shift => {
+            if is_down {
+                let n = (vk - 0x30) as usize;
+                if n >= 1 {
+                    commit_at(&mut app.engine, st, n - 1);
+                } else {
+                    send_chars(&[b'0' as u16]);
+                    clear(st);
+                }
+                unsafe { wm::PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0) };
+            }
+            (KeyAction::Swallow, 0, true)
+        }
+        0xBB => {
+            // '=' next page
+            if is_down {
+                let total_pages = st.items.len().div_ceil(PAGE_SIZE);
+                if st.page + 1 < total_pages {
+                    st.page += 1;
+                    debug_log(format!("page -> {}", st.page + 1));
+                    unsafe { wm::PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0) };
+                }
+            }
+            (KeyAction::Swallow, st.buffer.len(), true)
+        }
+        0xBD => {
+            // '-' previous page
+            if is_down && st.page > 0 {
+                st.page -= 1;
+                debug_log(format!("page -> {}", st.page + 1));
+                unsafe { wm::PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0) };
+            }
+            (KeyAction::Swallow, st.buffer.len(), true)
+        }
+        _ => {
+            if is_down && !ctrl {
+                if let Some(chars) = punct_char(vk, shift, &mut st.quote_open) {
+                    commit_at(&mut app.engine, st, 0);
+                    send_chars(&chars);
+                    debug_log(format!("punct after commit: {}", String::from_utf16_lossy(&chars)));
+                    unsafe { wm::PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0) };
+                    return (KeyAction::Swallow, 0, true);
+                }
+            }
+            (KeyAction::Pass, st.buffer.len(), true)
+        }
+    }
+}
+
+fn clear(st: &mut State) {
+    st.buffer.clear();
+    st.items.clear();
+    st.page = 0;
+}
+
+fn refresh_candidates(engine: &Engine, st: &mut State) {
+    let letters: String = st.buffer.iter().map(|&b| b as char).collect();
+    if debug_on() {
+        let t0 = std::time::Instant::now();
+        st.items = engine.suggest(&letters, MAX_ITEMS);
+        let us = t0.elapsed().as_micros();
+        debug_log(format!(
+            "query '{}' -> {} items in {} us\n{}",
+            letters,
+            st.items.len(),
+            us,
+            engine.explain(&letters, 9)
+        ));
+    } else {
+        st.items = engine.suggest(&letters, MAX_ITEMS);
+    }
+    if st.page * PAGE_SIZE >= st.items.len() {
+        st.page = 0;
+    }
+}
+
+fn commit_at(engine: &mut Engine, st: &mut State, idx_in_page: usize) {
+    let idx = st.page * PAGE_SIZE + idx_in_page;
+    if idx >= st.items.len() {
+        return;
+    }
+    let item = st.items[idx].clone();
+    SENDING.store(true, Ordering::SeqCst);
+    send_chars(&item.text_u16);
+    SENDING.store(false, Ordering::SeqCst);
+    // feed the MoE-style gate: shown list + user's choice = preference sample
+    let shown = st.items.clone();
+    if debug_on() {
+        let before = engine.gate_weights();
+        match engine.learn_selection(&shown, idx) {
+            Some((b, a, cw, tw)) => debug_log(format!(
+                "learn: chose wid {} over wid {}; weights {} -> {}",
+                cw,
+                tw,
+                fmt_weights(b),
+                fmt_weights(a)
+            )),
+            None => debug_log(format!(
+                "learn: chose model #1 (wid {}), gate unchanged",
+                item.word_id
+            )),
+        }
+        let _ = before;
+    } else {
+        engine.learn_selection(&shown, idx);
+    }
+    st.commits_since_save += 1;
+    clear(st);
+}
+
+fn fmt_weights(w: [f64; 4]) -> String {
+    format!("ctx={:.4} len={:.4} user={:.4} repeat={:.4}", w[0], w[1], w[2], w[3])
+}
+
+fn send_chars(chars: &[u16]) {
+    unsafe {
+        for &ch in chars {
+            let mut inputs = [
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: 0,
+                            wScan: ch,
+                            dwFlags: KEYEVENTF_UNICODE,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: 0,
+                            wScan: ch,
+                            dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+            ];
+            SendInput(2, inputs.as_mut_ptr(), std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+}
+// 注：部分内容可能由AI生成

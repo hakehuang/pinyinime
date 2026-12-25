@@ -1,0 +1,29 @@
+# ===== Rust 构建产物 =====
+target/
+
+# ===== 运行时用户数据（自学习，本地生成，勿提交）=====
+user_uni.txt
+user_bi.txt
+user_gate.txt
+debug.log
+
+# ===== 发布/生成产物（可重新构建或生成）=====
+PinyinIME.exe
+dict/pinyin.bin
+
+# ===== 下载的依赖与生成词库 =====
+source/dictbuild/python_deps/
+source/dictbuild/data/dict.txt
+source/dictbuild/data/*.bin
+source/vendor/
+
+# 1998 人民日报语料（corpus_*.txt）是带 bigram 全量重建的源数据，默认纳入版本库。
+# 若不想提交它们，取消下面两行的注释即可：
+# source/dictbuild/data/corpus_simple-199801.txt
+# source/dictbuild/data/corpus_199801_clear_utf8.txt
+
+# ===== Python / 系统杂项 =====
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
