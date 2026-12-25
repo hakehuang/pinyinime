@@ -25,7 +25,8 @@ use windows_sys::Win32::UI::Input::Ime::{
     ImmGetContext, ImmGetOpenStatus, ImmReleaseContext, ImmSetOpenStatus,
 };
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -66,6 +67,8 @@ static DBG_HWND: AtomicUsize = AtomicUsize::new(0);
 static DBG_LOG: Mutex<String> = Mutex::new(String::new());
 static DBG_LOG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static TASKBAR_CREATED: AtomicUsize = AtomicUsize::new(0);
+static SHIFT_HELD: AtomicBool = AtomicBool::new(false);
+static SHIFT_ALONE: AtomicBool = AtomicBool::new(false);
 
 const MENU_DEBUG: isize = 1003;
 const WM_APP_LOG: u32 = WM_APP + 3;
@@ -331,6 +334,24 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
+unsafe fn show_balloon(hwnd: HWND, title: &str, text: &str) {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = ID_TRAY;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+
+    let title_u16: Vec<u16> = title.encode_utf16().collect();
+    let text_u16: Vec<u16> = text.encode_utf16().collect();
+    let nt = title_u16.len().min(63);
+    let nx = text_u16.len().min(255);
+    nid.szInfoTitle[..nt].copy_from_slice(&title_u16[..nt]);
+    nid.szInfo[..nx].copy_from_slice(&text_u16[..nx]);
+
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
 // ---------------------------------------------------------------------------
 // candidate window
 
@@ -565,6 +586,9 @@ fn toggle_enabled() {
         let now_enabled = app.state.enabled;
         let hwnd = app.hwnd;
         drop(guard);
+        let msg = if now_enabled { "已切换到中文输入" } else { "已切换到英文输入" };
+        unsafe { show_balloon(hwnd, "拼音IME", msg); }
+        debug_log(format!("toggle EN/CN -> {}", if now_enabled { "CN" } else { "EN" }));
         if now_enabled {
             unsafe { ensure_ime_english(); }
         }
@@ -695,14 +719,37 @@ unsafe extern "system" fn keybd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
     if ncode >= 0 && !SENDING.load(Ordering::SeqCst) {
         let kbd = &*(lparam as *const KBDLLHOOKSTRUCT);
         if kbd.flags & LLKHF_INJECTED as u32 == 0 {
+            let vk = kbd.vk_code;
             let is_down = wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize;
             let is_up = wparam == WM_KEYUP as usize || wparam == WM_SYSKEYUP as usize;
-            if handle_key(kbd.vk_code, is_down, is_up) == KeyAction::Swallow {
+
+            // Shift-alone toggles CN/EN (like Ctrl+Space).
+            // NOTE: do NOT swallow the Shift events — pass both down/up through
+            // so the foreground app never sees a "stuck" Shift modifier.
+            if is_shift_vk(vk) {
+                if is_down {
+                    SHIFT_HELD.store(true, Ordering::SeqCst);
+                    SHIFT_ALONE.store(true, Ordering::SeqCst);
+                } else if is_up {
+                    SHIFT_HELD.store(false, Ordering::SeqCst);
+                    if SHIFT_ALONE.load(Ordering::SeqCst) {
+                        toggle_enabled();
+                    }
+                }
+            } else if is_down && SHIFT_HELD.load(Ordering::SeqCst) {
+                SHIFT_ALONE.store(false, Ordering::SeqCst);
+            }
+
+            if handle_key(vk, is_down, is_up) == KeyAction::Swallow {
                 return 1;
             }
         }
     }
     wm::CallNextHookEx(0, ncode, wparam, lparam)
+}
+
+fn is_shift_vk(vk: u32) -> bool {
+    matches!(vk, 0x10 | 0xA0 | 0xA1) // VK_SHIFT / VK_LSHIFT / VK_RSHIFT
 }
 
 #[derive(PartialEq, Debug)]
