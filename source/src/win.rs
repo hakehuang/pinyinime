@@ -33,7 +33,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetDlgItem, GetForegroundWindow, GetMessageW,
-    GetWindowThreadProcessId, IsWindowVisible, MoveWindow, SetDlgItemTextW, SetForegroundWindow,
+    GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible, MoveWindow,
+    SetDlgItemTextW, SetForegroundWindow, WindowFromPoint,
     SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
     ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GUITHREADINFO, HHOOK, HMENU, HWND_TOPMOST,
     IDC_ARROW, IDI_APPLICATION, LLKHF_INJECTED, MSG, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
@@ -284,6 +285,48 @@ pub fn run() {
 
         SetTimer(hwnd, TIMER_SAVE, 30_000, None);
         SetTimer(hwnd, TIMER_TOP, 200, None);
+
+        // Dedicated re-raise thread. WM_TIMER is a low-priority message that the
+        // loop can starve while typing (keyboard-hook work keeps the queue busy),
+        // so a real thread keeps the candidate window above other topmost popups
+        // (menus / tooltips / toast / another IME's candidate list).
+        {
+            let hwnd_raw = hwnd as isize;
+            std::thread::spawn(move || unsafe {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    let h = hwnd_raw as HWND;
+                    if IsWindow(h) == 0 {
+                        break;
+                    }
+                    if IsWindowVisible(h) == 0 {
+                        continue;
+                    }
+                    let mut rc: RECT = std::mem::zeroed();
+                    if GetWindowRect(h, &mut rc) == 0 {
+                        continue;
+                    }
+                    let center = POINT {
+                        x: (rc.left + rc.right) / 2,
+                        y: (rc.top + rc.bottom) / 2,
+                    };
+                    // Only touch z-order when something actually covers our center;
+                    // a non-topmost window can never be above us, so any other window
+                    // found there is a topmost popup that is covering the candidate list.
+                    if WindowFromPoint(center) != h {
+                        SetWindowPos(
+                            h,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            (SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) as u32,
+                        );
+                    }
+                }
+            });
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
