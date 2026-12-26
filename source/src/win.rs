@@ -19,8 +19,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD,
-    KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    GetAsyncKeyState, RegisterHotKey, ReleaseCapture, SendInput, SetCapture, UnregisterHotKey,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
 };
 use windows_sys::Win32::UI::Input::Ime::{
     ImmGetContext, ImmGetOpenStatus, ImmReleaseContext, ImmSetOpenStatus,
@@ -33,11 +33,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetDlgItem, GetForegroundWindow, GetMessageW,
-    GetWindowThreadProcessId, IsWindowVisible, MoveWindow, SetDlgItemTextW, SetForegroundWindow,
+    GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, MoveWindow,
+    SetDlgItemTextW, SetForegroundWindow,
     SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
     ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GUITHREADINFO, HHOOK, HMENU, HWND_TOPMOST,
     IDC_ARROW, IDI_APPLICATION, LLKHF_INJECTED, MSG, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WM_APP, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY,
+    WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_RBUTTONDOWN, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_PAINT, WNDCLASSW, WS_CHILD,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VSCROLL,
 };
@@ -70,6 +72,13 @@ static DBG_LOG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static TASKBAR_CREATED: AtomicUsize = AtomicUsize::new(0);
 static SHIFT_HELD: AtomicBool = AtomicBool::new(false);
 static SHIFT_ALONE: AtomicBool = AtomicBool::new(false);
+// Candidate window dragging: DRAG_ACTIVE while the left button is held on the
+// candidate window, DRAG_MANUAL once the user has moved it (so auto-positioning
+// leaves it where they put it, until the candidate list is dismissed).
+static DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DRAG_MANUAL: AtomicBool = AtomicBool::new(false);
+// (cursor x, cursor y, window x, window y) captured at mouse-down
+static DRAG_START: Mutex<(i32, i32, i32, i32)> = Mutex::new((0, 0, 0, 0));
 
 const MENU_DEBUG: isize = 1003;
 const WM_APP_LOG: u32 = WM_APP + 3;
@@ -402,6 +411,11 @@ unsafe extern "system" fn wnd_proc(
                     None => false,
                 }
             };
+            if !show {
+                // list dismissed: forget the manual drag position, next session
+                // follows the caret again
+                DRAG_MANUAL.store(false, Ordering::Relaxed);
+            }
             ShowWindow(hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
             InvalidateRect(hwnd, std::ptr::null(), 1);
             0
@@ -411,6 +425,48 @@ unsafe extern "system" fn wnd_proc(
             if msg_id == WM_RBUTTONDOWN {
                 show_tray_menu(hwnd);
             }
+            0
+        }
+        // --- drag the candidate window with the left mouse button ---
+        WM_LBUTTONDOWN => {
+            let mut pt: POINT = std::mem::zeroed();
+            GetCursorPos(&mut pt);
+            let mut rc: RECT = std::mem::zeroed();
+            GetWindowRect(hwnd, &mut rc);
+            *DRAG_START.lock().unwrap() = (pt.x, pt.y, rc.left, rc.top);
+            DRAG_ACTIVE.store(true, Ordering::Relaxed);
+            DRAG_MANUAL.store(true, Ordering::Relaxed);
+            SetCapture(hwnd);
+            0
+        }
+        WM_MOUSEMOVE => {
+            if DRAG_ACTIVE.load(Ordering::Relaxed) {
+                let mut pt: POINT = std::mem::zeroed();
+                GetCursorPos(&mut pt);
+                let (sx, sy, wx, wy) = *DRAG_START.lock().unwrap();
+                let nx = wx + (pt.x - sx);
+                let ny = wy + (pt.y - sy);
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    nx,
+                    ny,
+                    0,
+                    0,
+                    (SWP_NOSIZE | SWP_NOACTIVATE) as u32,
+                );
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            if DRAG_ACTIVE.load(Ordering::Relaxed) {
+                DRAG_ACTIVE.store(false, Ordering::Relaxed);
+                ReleaseCapture();
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            DRAG_ACTIVE.store(false, Ordering::Relaxed);
             0
         }
         WM_COMMAND => {
@@ -637,6 +693,20 @@ fn toggle_enabled() {
 }
 
 unsafe fn update_window_position(hwnd: HWND) {
+    // The user dragged the window: leave it where they put it (but keep it on
+    // top) until the candidate list is dismissed.
+    if DRAG_MANUAL.load(Ordering::Relaxed) {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            (SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) as u32,
+        );
+        return;
+    }
     let mut gti: GUITHREADINFO = std::mem::zeroed();
     gti.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
     let fg = GetForegroundWindow();
