@@ -70,9 +70,9 @@ static DBG_HWND: AtomicUsize = AtomicUsize::new(0);
 static DBG_LOG: Mutex<String> = Mutex::new(String::new());
 static DBG_LOG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static TASKBAR_CREATED: AtomicUsize = AtomicUsize::new(0);
-// Ctrl+Shift chord tracking: armed when Shift goes down while Ctrl is held and
-// no other key is pressed; toggles CN/EN when Shift is released.
-static CTRL_SHIFT_ARMED: AtomicBool = AtomicBool::new(false);
+// Ctrl+Alt+Shift chord tracking: armed when Shift goes down while Ctrl and Alt
+// are held and no other key is pressed; toggles CN/EN when Shift is released.
+static TOGGLE_ARMED: AtomicBool = AtomicBool::new(false);
 // Candidate window dragging: DRAG_ACTIVE while the left button is held on the
 // candidate window, DRAG_MANUAL once the user has moved it (so auto-positioning
 // leaves it where they put it, until the candidate list is dismissed).
@@ -880,26 +880,28 @@ unsafe extern "system" fn keybd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
             let is_down = wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize;
             let is_up = wparam == WM_KEYUP as usize || wparam == WM_SYSKEYUP as usize;
 
-            // Ctrl+Shift (and nothing else) toggles CN/EN.
+            // Ctrl+Alt+Shift (and nothing else) toggles CN/EN.
             // NOTE: do NOT swallow the chord's own keys — pass both down/up
-            // through so the foreground app never sees a stuck Ctrl/Shift.
-            if is_ctrl_vk(vk) {
-                // a fresh Ctrl press cannot carry a chord from before
+            // through so the foreground app never sees a stuck Ctrl/Alt/Shift.
+            if is_ctrl_vk(vk) || is_alt_vk(vk) {
+                // a fresh Ctrl or Alt press cannot carry a chord from before
                 if is_down {
-                    CTRL_SHIFT_ARMED.store(false, Ordering::SeqCst);
+                    TOGGLE_ARMED.store(false, Ordering::SeqCst);
                 }
             } else if is_shift_vk(vk) {
                 if is_down {
                     let ctrl_down =
                         unsafe { GetAsyncKeyState(0x11) as u16 & 0x8000 != 0 }; // VK_CONTROL
-                    CTRL_SHIFT_ARMED.store(ctrl_down, Ordering::SeqCst);
-                } else if is_up && CTRL_SHIFT_ARMED.load(Ordering::SeqCst) {
-                    CTRL_SHIFT_ARMED.store(false, Ordering::SeqCst);
+                    let alt_down =
+                        unsafe { GetAsyncKeyState(0x12) as u16 & 0x8000 != 0 }; // VK_MENU
+                    TOGGLE_ARMED.store(ctrl_down && alt_down, Ordering::SeqCst);
+                } else if is_up && TOGGLE_ARMED.load(Ordering::SeqCst) {
+                    TOGGLE_ARMED.store(false, Ordering::SeqCst);
                     toggle_enabled();
                 }
             } else if is_down {
-                // any other key between Ctrl+Shift down and Shift up breaks the chord
-                CTRL_SHIFT_ARMED.store(false, Ordering::SeqCst);
+                // any other key between Ctrl+Alt+Shift down and Shift up breaks the chord
+                TOGGLE_ARMED.store(false, Ordering::SeqCst);
             }
 
             if handle_key(vk, is_down, is_up) == KeyAction::Swallow {
@@ -916,6 +918,10 @@ fn is_shift_vk(vk: u32) -> bool {
 
 fn is_ctrl_vk(vk: u32) -> bool {
     matches!(vk, 0x11 | 0xA2 | 0xA3) // VK_CONTROL / VK_LCONTROL / VK_RCONTROL
+}
+
+fn is_alt_vk(vk: u32) -> bool {
+    matches!(vk, 0x12 | 0xA4 | 0xA5) // VK_MENU / VK_LMENU / VK_RMENU
 }
 
 #[derive(PartialEq, Debug)]
