@@ -13,8 +13,9 @@ use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, ValidateRect, DT_NOPREFIX,
-    DT_SINGLELINE, HBRUSH, HDC, HFONT,
+    FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, SelectObject, SetBkMode,
+    SetTextColor, ValidateRect, DT_NOPREFIX, DT_SINGLELINE, HBRUSH, HDC, HFONT, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -605,20 +606,53 @@ unsafe fn update_window_position(hwnd: HWND) {
     let mut pid: u32 = 0;
     let tid = GetWindowThreadProcessId(fg, &mut pid);
     let mut x = 0i32;
-    let mut y = 0i32;
+    let mut caret_top = 0i32;
+    let mut caret_bottom = 0i32;
     let ok = tid != 0 && wm::GetGUIThreadInfo(tid, &mut gti) != 0 && gti.hwndCaret != 0;
     if ok {
-        let mut pt = POINT { x: gti.rcCaret.left, y: gti.rcCaret.bottom };
+        let mut pb = POINT { x: gti.rcCaret.left, y: gti.rcCaret.bottom };
+        let mut pt = POINT { x: gti.rcCaret.left, y: gti.rcCaret.top };
+        ClientToScreen(gti.hwndCaret, &mut pb);
         ClientToScreen(gti.hwndCaret, &mut pt);
-        x = pt.x;
-        y = pt.y;
+        x = pb.x;
+        caret_bottom = pb.y;
+        caret_top = pt.y;
     } else {
         let mut pt: POINT = std::mem::zeroed();
         GetCursorPos(&mut pt);
         x = pt.x;
-        y = pt.y + 24;
+        caret_top = pt.y;
+        caret_bottom = pt.y;
     }
-    SetWindowPos(hwnd, HWND_TOPMOST, x, y + 4, 0, 0, (SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW) as u32);
+
+    // candidate window is fixed 440x120 (see CreateWindowExW)
+    const CAND_W: i32 = 440;
+    const CAND_H: i32 = 120;
+
+    // work area of the monitor under the caret (multi-monitor safe)
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let mon = MonitorFromPoint(POINT { x, y: caret_bottom }, MONITOR_DEFAULTTONEAREST);
+    let _ = GetMonitorInfoW(mon, &mut mi);
+    let wa = mi.rcWork;
+
+    let mut y = caret_bottom + 4;
+    // flip above the caret when it would overflow the bottom of the screen
+    if y + CAND_H > wa.bottom {
+        y = caret_top - CAND_H - 4;
+    }
+    // clamp into the work area
+    if y < wa.top {
+        y = wa.top;
+    }
+    if x < wa.left {
+        x = wa.left;
+    }
+    if x + CAND_W > wa.right {
+        x = wa.right - CAND_W;
+    }
+
+    SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, (SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW) as u32);
 }
 
 unsafe fn paint_candidates(hdc: HDC, rc: &RECT) {

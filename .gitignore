@@ -18,6 +18,7 @@ data/pinyin.bin
 # ===== 下载的依赖与生成词库 =====
 source/dictbuild/python_deps/
 source/dictbuild/data/dict.txt
+source/dictbuild/data/ext_words.txt
 source/dictbuild/data/*.bin
 source/vendor/
 
