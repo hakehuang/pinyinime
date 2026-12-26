@@ -181,10 +181,11 @@ pub fn run() {
         let exe = exe_path();
         let dir = exe.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf();
         // dict/pinyin.bin is the always-loaded default; data/pinyin.bin is an
-        // optional extension merged on top (checked first, loaded only if present).
+        // optional extension merged in the background (two-stage load).
         let dict_path = dir.join("dict").join("pinyin.bin");
         let ext_path = dir.join("data").join("pinyin.bin");
-        let engine = match Engine::load_with_ext(&dict_path, &ext_path) {
+        // Stage 1: load the base dict synchronously so the IME is ready fast.
+        let engine = match Engine::load(&dict_path) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("FATAL: cannot load dict {:?}: {}", dict_path, e);
@@ -258,6 +259,26 @@ pub fn run() {
         if hook == 0 {
             eprintln!("FATAL: SetWindowsHookExW failed");
             return;
+        }
+
+        // Stage 2: merge the extension dict on a background thread and hot-swap
+        // it into the running engine when ready (startup stays snappy).
+        if ext_path.exists() {
+            let base = dict_path.clone();
+            let ext = ext_path.clone();
+            std::thread::spawn(move || match Engine::load_with_ext(&base, &ext) {
+                Ok(mut merged) => {
+                    let mut guard = APP.lock().unwrap();
+                    if let Some(app) = guard.as_mut() {
+                        merged.transfer_user_model_from(&app.engine);
+                        app.engine = merged;
+                        let hwnd = app.hwnd;
+                        drop(guard);
+                        unsafe { wm::PostMessageW(hwnd, WM_APP_UPDATE, 0, 0) };
+                    }
+                }
+                Err(e) => eprintln!("ext dict merge failed: {e}"),
+            });
         }
 
         SetTimer(hwnd, TIMER_SAVE, 30_000, None);
@@ -605,25 +626,18 @@ unsafe fn update_window_position(hwnd: HWND) {
     let fg = GetForegroundWindow();
     let mut pid: u32 = 0;
     let tid = GetWindowThreadProcessId(fg, &mut pid);
-    let mut x = 0i32;
-    let mut caret_top = 0i32;
-    let mut caret_bottom = 0i32;
     let ok = tid != 0 && wm::GetGUIThreadInfo(tid, &mut gti) != 0 && gti.hwndCaret != 0;
-    if ok {
+    let (mut x, caret_top, caret_bottom) = if ok {
         let mut pb = POINT { x: gti.rcCaret.left, y: gti.rcCaret.bottom };
         let mut pt = POINT { x: gti.rcCaret.left, y: gti.rcCaret.top };
         ClientToScreen(gti.hwndCaret, &mut pb);
         ClientToScreen(gti.hwndCaret, &mut pt);
-        x = pb.x;
-        caret_bottom = pb.y;
-        caret_top = pt.y;
+        (pb.x, pt.y, pb.y)
     } else {
         let mut pt: POINT = std::mem::zeroed();
         GetCursorPos(&mut pt);
-        x = pt.x;
-        caret_top = pt.y;
-        caret_bottom = pt.y;
-    }
+        (pt.x, pt.y, pt.y)
+    };
 
     // candidate window is fixed 440x120 (see CreateWindowExW)
     const CAND_W: i32 = 440;

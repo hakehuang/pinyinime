@@ -220,6 +220,24 @@ impl Engine {
         eng
     }
 
+    /// Copy the user-model state (word counts, bigrams, gate weights, pending
+    /// log) from `other` into self. Used by the two-stage dict load: `other` is
+    /// the already-running base engine, `self` is the newly merged engine whose
+    /// word ids are a superset (base ids unchanged), so the copy is positional.
+    pub fn transfer_user_model_from(&mut self, other: &Engine) {
+        let n = other.user_uni.len().min(self.user_uni.len());
+        self.user_uni[..n].copy_from_slice(&other.user_uni[..n]);
+        self.user_uni_total = other.user_uni_total;
+        self.user_bi = other.user_bi.clone();
+        self.user_bi_total = other.user_bi_total.clone();
+        self.gate_w = other.gate_w;
+        self.last_wid = other.last_wid;
+        self.pending_log = other.pending_log.clone();
+        self.flushed_delta_bytes = other.flushed_delta_bytes;
+        self.recompute_ln_eff();
+        self.compute_max_ln();
+    }
+
     pub fn load_user_model(&mut self, db_path: &Path) {
         if self.load_user_db(db_path) {
             self.recompute_ln_eff();
