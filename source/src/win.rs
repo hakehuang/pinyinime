@@ -33,11 +33,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetDlgItem, GetForegroundWindow, GetMessageW,
-    GetWindowThreadProcessId, MoveWindow, SetDlgItemTextW, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
+    GetWindowThreadProcessId, IsWindowVisible, MoveWindow, SetDlgItemTextW, SetForegroundWindow,
+    SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
     ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GUITHREADINFO, HHOOK, HMENU, HWND_TOPMOST,
     IDC_ARROW, IDI_APPLICATION, LLKHF_INJECTED, MSG, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
     WM_RBUTTONDOWN, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_PAINT, WNDCLASSW, WS_CHILD,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VSCROLL,
 };
@@ -144,6 +144,7 @@ const ID_TRAY: u32 = 1;
 const MENU_TOGGLE: isize = 1001;
 const MENU_EXIT: isize = 1002;
 const TIMER_SAVE: usize = 7;
+const TIMER_TOP: usize = 8;
 
 const PAGE_SIZE: usize = 9;
 const MAX_ITEMS: usize = 45;
@@ -282,6 +283,7 @@ pub fn run() {
         }
 
         SetTimer(hwnd, TIMER_SAVE, 30_000, None);
+        SetTimer(hwnd, TIMER_TOP, 200, None);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
@@ -455,6 +457,20 @@ unsafe extern "system" fn wnd_proc(
                         app.engine.save_user_model(&app.dict_dir.join("user.db"));
                         app.state.commits_since_save = 0;
                     }
+                }
+            } else if wparam == TIMER_TOP {
+                // Re-assert topmost while visible so other topmost popups
+                // (menus / tooltips / other IME candidates) can't cover us.
+                if wm::IsWindowVisible(hwnd) != 0 {
+                    wm::SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        (SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) as u32,
+                    );
                 }
             }
             0
