@@ -33,8 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetDlgItem, GetForegroundWindow, GetMessageW,
-    GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible, MoveWindow,
-    SetDlgItemTextW, SetForegroundWindow, WindowFromPoint,
+    GetWindowThreadProcessId, IsWindowVisible, MoveWindow, SetDlgItemTextW, SetForegroundWindow,
     SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
     ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GUITHREADINFO, HHOOK, HMENU, HWND_TOPMOST,
     IDC_ARROW, IDI_APPLICATION, LLKHF_INJECTED, MSG, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
@@ -71,12 +70,6 @@ static DBG_LOG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static TASKBAR_CREATED: AtomicUsize = AtomicUsize::new(0);
 static SHIFT_HELD: AtomicBool = AtomicBool::new(false);
 static SHIFT_ALONE: AtomicBool = AtomicBool::new(false);
-// When the caret-adjacent spot is permanently covered by a shell popup in a
-// higher z-order band (e.g. the taskbar search flyout, which is above the
-// ordinary topmost band and can never be beaten by SetWindowPos), we dock the
-// candidate window at the top of the work area and keep it there until the
-// candidate list is dismissed.
-static PINNED_TOP: AtomicBool = AtomicBool::new(false);
 
 const MENU_DEBUG: isize = 1003;
 const WM_APP_LOG: u32 = WM_APP + 3;
@@ -292,74 +285,6 @@ pub fn run() {
         SetTimer(hwnd, TIMER_SAVE, 30_000, None);
         SetTimer(hwnd, TIMER_TOP, 200, None);
 
-        // Dedicated re-raise thread. WM_TIMER is a low-priority message that the
-        // loop can starve while typing (keyboard-hook work keeps the queue busy),
-        // so a real thread keeps the candidate window above other topmost popups
-        // (menus / tooltips / toast / another IME's candidate list).
-        {
-            let hwnd_raw = hwnd as isize;
-            std::thread::spawn(move || unsafe {
-                loop {
-                    std::thread::sleep(std::time::Duration::from_millis(60));
-                    let h = hwnd_raw as HWND;
-                    if IsWindow(h) == 0 {
-                        break;
-                    }
-                    if IsWindowVisible(h) == 0 {
-                        // candidate list dismissed: release the dock so the next
-                        // session positions normally next to the caret again
-                        PINNED_TOP.store(false, Ordering::Relaxed);
-                        continue;
-                    }
-                    let mut rc: RECT = std::mem::zeroed();
-                    if GetWindowRect(h, &mut rc) == 0 {
-                        continue;
-                    }
-                    let center = POINT {
-                        x: (rc.left + rc.right) / 2,
-                        y: (rc.top + rc.bottom) / 2,
-                    };
-                    // Only touch z-order when something actually covers our center;
-                    // a non-topmost window can never be above us, so any other window
-                    // found there is a topmost popup that is covering the candidate list.
-                    if WindowFromPoint(center) == h {
-                        continue;
-                    }
-                    // 1) try to out-raise it (beats ordinary topmost popups)
-                    SetWindowPos(
-                        h,
-                        HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        (SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) as u32,
-                    );
-                    if WindowFromPoint(center) == h {
-                        continue;
-                    }
-                    // 2) still covered -> a higher z-order band window (taskbar
-                    //    search flyout / start menu) that SetWindowPos can never
-                    //    beat. Dock the candidate window to the top of the work
-                    //    area so it stays readable, and keep it there.
-                    PINNED_TOP.store(true, Ordering::Relaxed);
-                    let mut mi: MONITORINFO = std::mem::zeroed();
-                    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-                    let mon = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
-                    let _ = GetMonitorInfoW(mon, &mut mi);
-                    SetWindowPos(
-                        h,
-                        HWND_TOPMOST,
-                        mi.rcWork.left + 8,
-                        mi.rcWork.top + 8,
-                        0,
-                        0,
-                        (SWP_NOSIZE | SWP_NOACTIVATE) as u32,
-                    );
-                }
-            });
-        }
-
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -477,10 +402,6 @@ unsafe extern "system" fn wnd_proc(
                     None => false,
                 }
             };
-            if !show {
-                // list dismissed: release the top dock immediately
-                PINNED_TOP.store(false, Ordering::Relaxed);
-            }
             ShowWindow(hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
             InvalidateRect(hwnd, std::ptr::null(), 1);
             0
@@ -716,20 +637,6 @@ fn toggle_enabled() {
 }
 
 unsafe fn update_window_position(hwnd: HWND) {
-    // While docked at the top (a shell flyout is covering the caret-adjacent
-    // spot) keep the window where it is; just make sure it stays topmost.
-    if PINNED_TOP.load(Ordering::Relaxed) {
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            (SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) as u32,
-        );
-        return;
-    }
     let mut gti: GUITHREADINFO = std::mem::zeroed();
     gti.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
     let fg = GetForegroundWindow();
@@ -758,6 +665,23 @@ unsafe fn update_window_position(hwnd: HWND) {
     let mon = MonitorFromPoint(POINT { x, y: caret_bottom }, MONITOR_DEFAULTTONEAREST);
     let _ = GetMonitorInfoW(mon, &mut mi);
     let wa = mi.rcWork;
+
+    // Caret inside the taskbar / appbar reserved band (e.g. typing in the
+    // taskbar search box). Anything we put next to the caret there lands under
+    // the shell flyout, which lives in a higher z-order band that topmost can
+    // never beat, so just park the candidate list at the top of the work area.
+    if caret_bottom > wa.bottom {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            wa.left + 8,
+            wa.top + 8,
+            0,
+            0,
+            (SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW) as u32,
+        );
+        return;
+    }
 
     let mut y = caret_bottom + 4;
     // flip above the caret when it would overflow the bottom of the work area
