@@ -132,55 +132,70 @@ FLAG_EXACT = 1
 FLAG_FUZZY = 2
 
 MAX_WORD_LEN = 8
-MAX_VARIANTS = 6
-FUZZY_MIN_FREQ = 10  # fuzzy variants only for reasonably common words
+MAX_VARIANTS = 8
+FUZZY_MIN_FREQ = 5  # fuzzy variants only for reasonably common words
 
 
 def is_han(s: str) -> bool:
     return all("\u4e00" <= c <= "\u9fff" or c == "〇" for c in s)
 
 
-def fuzzy_variants_of_syll(syl: str) -> list:
-    """All fuzzy-transformed spellings of one syllable (excluding itself)."""
-    out = set()
-    initials = ["zh", "ch", "sh", "z", "c", "s", "n", "l", "r", "f", "h"]
-    rest = ""
-    head = ""
-    for ini in initials:
+def split_syll(syl: str):
+    """Split a syllable into (initial, final)."""
+    for ini in ("zh", "ch", "sh", "z", "c", "s", "n", "l", "r", "f", "h",
+                "b", "p", "m", "d", "t", "g", "k", "j", "q", "x", "y", "w"):
         if syl.startswith(ini):
-            head = ini
-            rest = syl[len(ini):]
-            break
-    else:
-        rest = syl
-    for alt in FZ_INIT.get(head, []):
-        out.add(alt + rest)
+            return ini, syl[len(ini):]
+    return "", syl
+
+
+def fuzzy_variants_of_syll(syl: str) -> list:
+    """All fuzzy-transformed spellings of one syllable (excluding itself).
+
+    Covers initial-only, final-only and combined initial+final variants, so
+    e.g. "zhang" yields zang, zhan and zan.
+    """
+    head, rest = split_syll(syl)
+    inits = [head] + FZ_INIT.get(head, [])
+    finals = [rest]
     for fin, alts in FZ_FINAL.items():
         if rest.endswith(fin):
-            base = rest[: -len(fin)]
-            for a in alts:
-                out.add(head + base + a)
+            base_part = rest[: -len(fin)]
+            finals.extend(base_part + a for a in alts)
+    out = set()
+    for h in inits:
+        for f in finals:
+            out.add(h + f)
     out.discard(syl)
-    return out
+    return sorted(out)
 
 
 def variants_of_seq(seq) -> list:
-    """Cartesian product of per-syllable fuzzy variants, capped."""
+    """Fuzzy variants of a syllable sequence, capped at MAX_VARIANTS.
+
+    Single-syllable changes come first (the most likely typo), then multi-
+    syllable combinations, so the cap never starves the later syllables.
+    """
+    from itertools import combinations, product
     per_pos = [fuzzy_variants_of_syll(s) for s in seq]
-    results = [tuple(seq)]
-    for i, alts in enumerate(per_pos):
-        if not alts:
-            continue
-        new = []
-        for r in results:
-            for a in alts:
-                v = r[:i] + (a,) + r[i + 1:]
-                if v not in results:
-                    new.append(v)
-        results.extend(new)
-        if len(results) > MAX_VARIANTS + 1:
-            break
-    return [r for r in results[1:]][:MAX_VARIANTS]
+    positions = [i for i, alts in enumerate(per_pos) if alts]
+    if not positions:
+        return []
+    out = []
+    seen = {tuple(seq)}
+    for k in range(1, len(positions) + 1):
+        for combo in combinations(positions, k):
+            for alts in product(*(per_pos[i] for i in combo)):
+                v = list(seq)
+                for i, a in zip(combo, alts):
+                    v[i] = a
+                v = tuple(v)
+                if v not in seen:
+                    seen.add(v)
+                    out.append(v)
+                    if len(out) >= MAX_VARIANTS:
+                        return out
+    return out
 
 
 class TrieNode:
@@ -273,7 +288,7 @@ def main():
         insert(seq, id_freq[wid], wid, FLAG_EXACT)
         for r in id_extra[wid]:
             insert(r, max(1, id_freq[wid] // 2), wid, FLAG_EXACT)
-        if len(seq) >= 2 and id_freq[wid] >= FUZZY_MIN_FREQ:
+        if id_freq[wid] >= FUZZY_MIN_FREQ:
             for v in variants_of_seq(seq):
                 insert(v, id_freq[wid], wid, FLAG_FUZZY)
 

@@ -30,7 +30,7 @@
 
 - 候选窗跟随插入光标位置显示（部分窗口不提供光标位置时，显示在鼠标附近）
 - 撇号可强制切分音节：`xi'an` 直达"西安"
-- 模糊音已内置：zh/z、ch/c、sh/s、n/l、f/h、an/ang、en/eng、in/ing（打 `zang` 也能出"张"相关词）
+- 模糊音已内置：zh/z、ch/c、sh/s、n/l/r、f/h、an/ang、en/eng、in/ing；单字与多字词都支持，且声母+韵母可同时模糊（`zang`/`zan`/`zhan` 都能出"张"）
 
 ## 自学习
 

@@ -18,7 +18,7 @@ use std::path::Path;
 pub const FLAG_EXACT: u8 = 1;
 pub const FLAG_FUZZY: u8 = 2;
 
-const FUZZY_PENALTY: f64 = 2.5; // nats subtracted from fuzzy postings
+const FUZZY_PENALTY: f64 = 2.0; // nats subtracted from fuzzy postings
 const USER_K_UNI: f64 = 1000.0; // user unigram pseudo-count weight
 const USER_K_BI: f64 = 100.0;   // user bigram pseudo-count weight
 const BIGRAM_ALPHA: f64 = 2.0;  // bigram smoothing toward unigram
@@ -837,7 +837,7 @@ impl Engine {
         }
         const PER_NODE_CAP: usize = 48;
         const PARTIAL_PENALTY: f64 = 6.0; // predictive completions rank below exact
-        const FUZZY_CROSS_PENALTY: f64 = 2.0; // fuzzy reading likely crosses a stated boundary
+        const FUZZY_CROSS_PENALTY: f64 = 1.5; // fuzzy reading likely crosses a stated boundary
         let align_bonus = if bounds.is_empty() { 0.0 } else { 4.0 };
         let has_bounds = !bounds.is_empty();
         let n_bounds_in = |a: usize, b: usize| bounds.iter().filter(|&&x| x > a && x < b).count();

@@ -80,6 +80,8 @@ fn fuzzy_pinyin() {
     println!("zang -> {:?}", texts);
     assert!(texts.iter().any(|t| t.contains("张") || t.contains("脏")),
         "zang -> {:?}", texts);
+    // single-character fuzzy: zang -> 张 (zhang)
+    assert!(texts.iter().any(|t| t.contains("张")), "zang -> {:?}", texts);
 }
 
 #[test]
