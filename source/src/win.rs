@@ -667,11 +667,16 @@ unsafe fn update_window_position(hwnd: HWND) {
     let wa = mi.rcWork;
 
     let mut y = caret_bottom + 4;
-    // flip above the caret when it would overflow the bottom of the screen
+    // flip above the caret when it would overflow the bottom of the work area
     if y + CAND_H > wa.bottom {
         y = caret_top - CAND_H - 4;
     }
-    // clamp into the work area
+    // hard clamp: never let the window dip below the work-area bottom (taskbar),
+    // even when the caret itself sits under the taskbar (window partially off-screen)
+    if y + CAND_H > wa.bottom {
+        y = wa.bottom - CAND_H;
+    }
+    // clamp into the work area (top / left / right)
     if y < wa.top {
         y = wa.top;
     }
