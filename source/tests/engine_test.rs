@@ -100,6 +100,28 @@ fn query_speed() {
 }
 
 #[test]
+fn typo_correction() {
+    // mistyped pinyin (dropped / swapped / wrong letters) still surfaces the
+    // intended word via the bounded edit-distance trie walk
+    let eng = engine();
+    let cases: &[(&str, &str)] = &[
+        ("nihso", "你好"),   // wrong letter
+        ("zhnag", "张"),     // transposed letters
+        ("beijign", "北京"), // transposed letters
+        ("zhonggu", "中国"), // dropped letter
+        ("womne", "我们"),   // transposed letters
+    ];
+    for (q, want) in cases {
+        let texts = top_texts(&eng, q, 9);
+        println!("{q} -> {texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains(want)),
+            "typo {q} should surface {want}, got {texts:?}"
+        );
+    }
+}
+
+#[test]
 fn user_learning_boosts() {
     let mut eng = engine();
     // learn a rare-ish word twice, it should rise in candidates

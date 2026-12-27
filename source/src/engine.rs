@@ -54,6 +54,168 @@ fn beam_width() -> usize {
     })
 }
 
+// Typo / error-input correction: a bounded edit-distance match of one syllable
+// against the typed prefix, with QWERTY-adjacency-weighted substitution costs.
+// A/B with IME_EDIT_BUDGET=<n> (0 disables) and IME_EDIT_PENALTY=<nats/unit>.
+const EDIT_INS: f64 = 1.0; // extra typed letter inside a syllable
+const EDIT_DEL: f64 = 1.0; // missed letter inside a syllable
+const EDIT_TRANS: f64 = 0.6; // two adjacent letters swapped (very common typo)
+const EDIT_EXTRA: usize = 2; // extra typed letters considered per syllable
+const EDIT_TOTAL_BUDGET: f64 = 3.0; // max edit cost over a whole word
+const EDIT_PENALTY: f64 = 5.0; // nats subtracted per unit of edit cost
+// Flat penalty for any edit-derived candidate, so exact matches always rank
+// above corrections; corrections only surface when exact candidates run out.
+const EDIT_BASE_PENALTY: f64 = 5.0;
+// The edit pass only runs when the exact pass found few solid candidates and
+// the input is word-length (sentence-level correction is out of scope).
+const EDIT_MIN_EXACT: usize = 8;
+const EDIT_MAX_LEN: usize = 16;
+const EDIT_MAX_POPS: usize = 800; // hard bound on edit-pass node expansions
+
+fn edit_total_budget() -> f64 {
+    static B: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        std::env::var("IME_EDIT_BUDGET")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(EDIT_TOTAL_BUDGET)
+    })
+}
+
+fn edit_penalty() -> f64 {
+    static P: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        std::env::var("IME_EDIT_PENALTY")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(EDIT_PENALTY)
+    })
+}
+
+/// QWERTY key coordinates (column, row) for adjacency-based substitution cost.
+fn key_xy(c: u8) -> (f64, f64) {
+    match c {
+        b'q' => (0.0, 0.0), b'w' => (1.0, 0.0), b'e' => (2.0, 0.0), b'r' => (3.0, 0.0),
+        b't' => (4.0, 0.0), b'y' => (5.0, 0.0), b'u' => (6.0, 0.0), b'i' => (7.0, 0.0),
+        b'o' => (8.0, 0.0), b'p' => (9.0, 0.0),
+        b'a' => (0.5, 1.0), b's' => (1.5, 1.0), b'd' => (2.5, 1.0), b'f' => (3.5, 1.0),
+        b'g' => (4.5, 1.0), b'h' => (5.5, 1.0), b'j' => (6.5, 1.0), b'k' => (7.5, 1.0),
+        b'l' => (8.5, 1.0),
+        b'z' => (0.75, 2.0), b'x' => (1.75, 2.0), b'c' => (2.75, 2.0), b'v' => (3.75, 2.0),
+        b'b' => (4.75, 2.0), b'n' => (5.75, 2.0), b'm' => (6.75, 2.0),
+        _ => (-10.0, -10.0),
+    }
+}
+
+/// Substitution cost between two letters: physically adjacent keys are the most
+/// likely mistypes and cost less than an arbitrary key.
+fn subst_cost(a: u8, b: u8) -> f64 {
+    if a == b {
+        return 0.0;
+    }
+    let (ax, ay) = key_xy(a);
+    let (bx, by) = key_xy(b);
+    let d = ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt();
+    if d <= 1.15 {
+        0.5
+    } else if d <= 2.0 {
+        0.8
+    } else {
+        1.0
+    }
+}
+
+/// Best alignment of the whole syllable `syl` against a bounded prefix of
+/// `typed`, allowing insert/delete/substitute within the edit budget.
+/// Returns (edit_cost, consumed_typed_letters) or None if no alignment within
+/// `budget`.
+fn syllable_edit_match(typed: &[u8], syl: &[u8], budget: f64) -> Option<(f64, usize)> {
+    let m = syl.len();
+    if m == 0 || m > 7 || typed.is_empty() || budget <= 0.0 {
+        return None;
+    }
+    // only a small window of the typed text can align to one syllable
+    let n = typed.len().min(m + EDIT_EXTRA);
+    let t = &typed[..n];
+    // cheap necessary condition: syl[0] must align to one of the first few typed
+    // letters within budget (inserting skipped letters costs EDIT_INS each)
+    let max_skip = ((budget / EDIT_INS).floor() as usize).min(n - 1);
+    let mut ok = false;
+    for i in 0..=max_skip {
+        if i as f64 * EDIT_INS + subst_cost(t[i], syl[0]) <= budget {
+            ok = true;
+            break;
+        }
+    }
+    if !ok {
+        return None;
+    }
+    let mut dp = [[f64::INFINITY; 10]; 10];
+    for j in 0..=m {
+        dp[0][j] = j as f64 * EDIT_DEL; // typed empty -> delete every syllable letter
+    }
+    for i in 0..=n {
+        dp[i][0] = i as f64 * EDIT_INS;
+    }
+    let mut best_cost = f64::INFINITY;
+    let mut best_consumed = 0usize;
+    for i in 1..=n {
+        for j in 1..=m {
+            let sub = if t[i - 1] == syl[j - 1] {
+                0.0
+            } else {
+                subst_cost(t[i - 1], syl[j - 1])
+            };
+            let mut v = (dp[i - 1][j] + EDIT_DEL)
+                .min(dp[i][j - 1] + EDIT_INS)
+                .min(dp[i - 1][j - 1] + sub);
+            // adjacent transposition (Damerau): t[i-2]t[i-1] == syl[j-1]syl[j-2]
+            if i >= 2 && j >= 2 && t[i - 1] == syl[j - 2] && t[i - 2] == syl[j - 1] {
+                v = v.min(dp[i - 2][j - 2] + EDIT_TRANS);
+            }
+            dp[i][j] = v;
+        }
+        if dp[i][m] < best_cost {
+            best_cost = dp[i][m];
+            best_consumed = i;
+        }
+    }
+    if best_cost <= budget && best_consumed >= 1 {
+        Some((best_cost, best_consumed))
+    } else {
+        None
+    }
+}
+
+/// Best-first trie-walk state ordered by accumulated edit cost (min-heap).
+#[derive(Clone, Copy)]
+struct WState {
+    edits: f64,
+    node: u32,
+    i: usize,
+    aligned: usize,
+}
+impl PartialEq for WState {
+    fn eq(&self, other: &Self) -> bool {
+        self.edits == other.edits
+    }
+}
+impl Eq for WState {}
+impl PartialOrd for WState {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for WState {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // reversed: BinaryHeap pops the smallest edit cost first
+        other
+            .edits
+            .partial_cmp(&self.edits)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    }
+}
+
 // Adaptive user-model pseudo-count weights: trust the user's own history more
 // as it accumulates instead of a fixed K from day one. K ramps from BASE to
 // MAX with a saturating n/(n+HALF) curve.
@@ -902,80 +1064,27 @@ impl Engine {
         if letters.is_empty() {
             return vec![];
         }
-        const PER_NODE_CAP: usize = 48;
-        const PARTIAL_PENALTY: f64 = 6.0; // predictive completions rank below exact
-        const FUZZY_CROSS_PENALTY: f64 = 1.5; // fuzzy reading likely crosses a stated boundary
-        let align_bonus = if bounds.is_empty() { 0.0 } else { 4.0 };
-        let has_bounds = !bounds.is_empty();
-        let n_bounds_in = |a: usize, b: usize| bounds.iter().filter(|&&x| x > a && x < b).count();
         let mut raw: Vec<(f64, bool, Posting)> = Vec::new();
         let mut seen_wid: std::collections::HashMap<u32, usize> = Default::default();
-        let mut stack: Vec<(u32, usize, usize)> = vec![(0, 0, 0)]; // (node, i, aligned)
-        while let Some((node, i, aligned)) = stack.pop() {
-            if i == letters.len() {
-                let aligned_full = aligned == n_bounds_in(0, i);
-                for p in self.node_posts_dual(node, PER_NODE_CAP, PER_NODE_CAP / 2) {
-                    let fuzzy = p.flags & FLAG_FUZZY != 0;
-                    let mut d = 0.0;
-                    if fuzzy {
-                        d -= FUZZY_PENALTY;
-                        if has_bounds {
-                            d -= FUZZY_CROSS_PENALTY;
-                        }
-                    } else if aligned_full {
-                        d += align_bonus;
-                    }
-                    let x = self.gate_features(p.word_id, p.word_len as usize);
-                    let score = self.ln_eff[p.word_id as usize] as f64 + d + self.gate_dot(&x);
-                    self.push_post(&mut raw, &mut seen_wid, p, false, score);
-                }
-                // one-level lookahead: words extending the typed prefix
-                for (_s, ch) in self.children_pruned(node, PRUNE_WORD_MODE) {
-                    for p in self.node_posts_dual(ch, PER_NODE_CAP / 2, PER_NODE_CAP / 4) {
-                        let fuzzy = p.flags & FLAG_FUZZY != 0;
-                        let mut d = -PARTIAL_PENALTY;
-                        if fuzzy {
-                            d -= FUZZY_PENALTY;
-                        }
-                        let x = self.gate_features(p.word_id, p.word_len as usize);
-                        let score = self.ln_eff[p.word_id as usize] as f64 + d + self.gate_dot(&x);
-                        self.push_post(&mut raw, &mut seen_wid, p, true, score);
-                    }
-                }
-            } else {
-                let rem = &letters[i..];
-                for (syl_id, ch) in self.children_pruned(node, PRUNE_WORD_MODE) {
-                    let sb = self.syl_bytes(syl_id);
-                    if sb.len() <= rem.len() && &rem[..sb.len()] == sb {
-                        let j = i + sb.len();
-                        if !Self::crosses_boundary(&bounds, i, j) {
-                            let al = aligned + bounds.iter().filter(|&&b| b == j).count();
-                            stack.push((ch, j, al));
-                        }
-                    } else if rem.len() < sb.len() && sb.starts_with(rem) {
-                        // partial last syllable; must not cross a boundary either
-                        if !Self::crosses_boundary(&bounds, i, letters.len()) {
-                            let aligned_full = aligned == n_bounds_in(0, i);
-                            for p in self.node_posts_dual(ch, PER_NODE_CAP / 2, PER_NODE_CAP / 4) {
-                                let fuzzy = p.flags & FLAG_FUZZY != 0;
-                                let mut d = -PARTIAL_PENALTY;
-                                if fuzzy {
-                                    d -= FUZZY_PENALTY;
-                                    if has_bounds {
-                                        d -= FUZZY_CROSS_PENALTY;
-                                    }
-                                } else if aligned_full {
-                                    d += align_bonus;
-                                }
-                                let x = self.gate_features(p.word_id, p.word_len as usize);
-                                let score =
-                                    self.ln_eff[p.word_id as usize] as f64 + d + self.gate_dot(&x);
-                                self.push_post(&mut raw, &mut seen_wid, p, true, score);
-                            }
-                        }
-                    }
-                }
-            }
+        // 1) exact pass: exact syllables, fuzzy postings and partial completions
+        self.walk_word_candidates(&letters, &bounds, false, 0, &mut raw, &mut seen_wid);
+        // 2) typo-correction pass: only when the exact pass found few solid
+        //    candidates and the input is word-length (sentence-level correction
+        //    is a separate, later feature).
+        let exact_full = raw.iter().filter(|(_, partial, _)| !*partial).count();
+        if exact_full < EDIT_MIN_EXACT
+            && letters.len() >= 2
+            && letters.len() <= EDIT_MAX_LEN
+            && edit_total_budget() > 0.0
+        {
+            self.walk_word_candidates(
+                &letters,
+                &bounds,
+                true,
+                EDIT_MAX_POPS,
+                &mut raw,
+                &mut seen_wid,
+            );
         }
         raw.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
         if std::env::var("IME_DEBUG").is_ok() {
@@ -996,6 +1105,133 @@ impl Engine {
             }
         }
         out
+    }
+
+    /// Trie walk collecting word candidates. `allow_edit` turns on the bounded
+    /// edit-distance (typo) arcs; `max_pops` (0 = unlimited) hard-bounds the
+    /// number of expanded nodes.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_word_candidates(
+        &self,
+        letters: &[u8],
+        bounds: &[usize],
+        allow_edit: bool,
+        max_pops: usize,
+        raw: &mut Vec<(f64, bool, Posting)>,
+        seen_wid: &mut std::collections::HashMap<u32, usize>,
+    ) {
+        const PER_NODE_CAP: usize = 48;
+        const PARTIAL_PENALTY: f64 = 6.0; // predictive completions rank below exact
+        const FUZZY_CROSS_PENALTY: f64 = 1.5; // fuzzy reading likely crosses a stated boundary
+        let align_bonus = if bounds.is_empty() { 0.0 } else { 4.0 };
+        let has_bounds = !bounds.is_empty();
+        let n_bounds_in = |a: usize, b: usize| bounds.iter().filter(|&&x| x > a && x < b).count();
+        let edit_budget_total = edit_total_budget();
+        let edit_pen = edit_penalty();
+        // Best-first (Dijkstra-like) over accumulated edit cost, so the exact
+        // paths and cheap corrections are explored before expensive guesses.
+        let mut stack: std::collections::BinaryHeap<WState> =
+            std::collections::BinaryHeap::new();
+        stack.push(WState { edits: 0.0, node: 0, i: 0, aligned: 0 });
+        // best (lowest) edit cost per (node, position): never re-expand the same
+        // trie node through a costlier edit path
+        let mut seen_state: std::collections::HashMap<(u32, usize), f64> = Default::default();
+        seen_state.insert((0, 0), 0.0);
+        let mut pops = 0usize;
+        while let Some(WState { edits, node, i, aligned }) = stack.pop() {
+            pops += 1;
+            if max_pops != 0 && pops > max_pops {
+                break; // safety bound; the heap pops the least useful states last
+            }
+            let edit_pen_here = edit_pen * edits;
+            let edit_base_here = if edits > 0.0 { EDIT_BASE_PENALTY } else { 0.0 };
+            if i == letters.len() {
+                let aligned_full = aligned == n_bounds_in(0, i);
+                for p in self.node_posts_dual(node, PER_NODE_CAP, PER_NODE_CAP / 2) {
+                    let fuzzy = p.flags & FLAG_FUZZY != 0;
+                    let mut d = 0.0;
+                    if fuzzy {
+                        d -= FUZZY_PENALTY;
+                        if has_bounds {
+                            d -= FUZZY_CROSS_PENALTY;
+                        }
+                    } else if aligned_full {
+                        d += align_bonus;
+                    }
+                    d -= edit_pen_here + edit_base_here;
+                    let x = self.gate_features(p.word_id, p.word_len as usize);
+                    let score = self.ln_eff[p.word_id as usize] as f64 + d + self.gate_dot(&x);
+                    self.push_post(raw, seen_wid, p, false, score);
+                }
+                // one-level lookahead: words extending the typed prefix
+                for (_s, ch) in self.children_pruned(node, PRUNE_WORD_MODE) {
+                    for p in self.node_posts_dual(ch, PER_NODE_CAP / 2, PER_NODE_CAP / 4) {
+                        let fuzzy = p.flags & FLAG_FUZZY != 0;
+                        let mut d = -PARTIAL_PENALTY - edit_pen_here - edit_base_here;
+                        if fuzzy {
+                            d -= FUZZY_PENALTY;
+                        }
+                        let x = self.gate_features(p.word_id, p.word_len as usize);
+                        let score = self.ln_eff[p.word_id as usize] as f64 + d + self.gate_dot(&x);
+                        self.push_post(raw, seen_wid, p, true, score);
+                    }
+                }
+            } else {
+                let rem = &letters[i..];
+                for (syl_id, ch) in self.children_pruned(node, PRUNE_WORD_MODE) {
+                    let sb = self.syl_bytes(syl_id);
+                    if sb.len() <= rem.len() && &rem[..sb.len()] == sb {
+                        let j = i + sb.len();
+                        if !Self::crosses_boundary(bounds, i, j) {
+                            let key = (ch, j);
+                            if seen_state.get(&key).map_or(true, |&b| edits < b) {
+                                seen_state.insert(key, edits);
+                                let al = aligned + bounds.iter().filter(|&&b| b == j).count();
+                                stack.push(WState { edits, node: ch, i: j, aligned: al });
+                            }
+                        }
+                    } else if rem.len() < sb.len() && sb.starts_with(rem) {
+                        // partial last syllable; must not cross a boundary either
+                        if !Self::crosses_boundary(bounds, i, letters.len()) {
+                            let aligned_full = aligned == n_bounds_in(0, i);
+                            for p in self.node_posts_dual(ch, PER_NODE_CAP / 2, PER_NODE_CAP / 4) {
+                                let fuzzy = p.flags & FLAG_FUZZY != 0;
+                                let mut d = -PARTIAL_PENALTY - edit_pen_here - edit_base_here;
+                                if fuzzy {
+                                    d -= FUZZY_PENALTY;
+                                    if has_bounds {
+                                        d -= FUZZY_CROSS_PENALTY;
+                                    }
+                                } else if aligned_full {
+                                    d += align_bonus;
+                                }
+                                let x = self.gate_features(p.word_id, p.word_len as usize);
+                                let score =
+                                    self.ln_eff[p.word_id as usize] as f64 + d + self.gate_dot(&x);
+                                self.push_post(raw, seen_wid, p, true, score);
+                            }
+                        }
+                    } else if allow_edit && edit_budget_total - edits > 0.0 {
+                        // typo correction: bounded edit-distance match of this
+                        // syllable against the typed prefix (adjacency-weighted)
+                        if let Some((cost, consumed)) =
+                            syllable_edit_match(rem, sb, edit_budget_total - edits)
+                        {
+                            let j = i + consumed;
+                            if !Self::crosses_boundary(bounds, i, j) {
+                                let ne = edits + cost;
+                                let key = (ch, j);
+                                if seen_state.get(&key).map_or(true, |&b| ne < b) {
+                                    seen_state.insert(key, ne);
+                                    let al = aligned + bounds.iter().filter(|&&b| b == j).count();
+                                    stack.push(WState { edits: ne, node: ch, i: j, aligned: al });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn push_post(
@@ -1226,13 +1462,6 @@ impl Engine {
             return (0, total);
         }
         (0, 0)
-    }
-
-    fn bigram_total(&self, w1: u32) -> u32 {
-        match self.bigram_prev_index(w1) {
-            Some(i) => self.dict.bi_prev_total[i],
-            None => 0,
-        }
     }
 
     fn bigram_prev_index(&self, w1: u32) -> Option<usize> {
