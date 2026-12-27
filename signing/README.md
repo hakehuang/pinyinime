@@ -1,5 +1,8 @@
 # 代码签名
 
+> 想了解**通用的** Authenticode 自签名流程（OpenSSL 生成证书 + osslsigncode 签名 + 让本机信任，
+> 不限于本项目），见 [authenticode-guide.md](authenticode-guide.md)。
+
 `PinyinIME.exe` 用自签名证书做了 Authenticode 签名，避免 SmartScreen「未知发布者」和
 Defender 的误报。签名用 **osslsigncode**（OpenSSL 实现），不依赖 Windows 加密 API，
 所以在沙盒里也能签。

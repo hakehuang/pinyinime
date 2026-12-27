@@ -79,6 +79,10 @@
 `source/` 目录：Rust 工程（engine 引擎 + win 前端）；`source/dictbuild/` 是词库构建工具
 （Windows 版 `build_dict.py`，见其 README）。重新构建词库：`python build_dict.py`（需 pypinyin，已打包在 `dictbuild/python_deps/`）。
 
+签名相关：本项目用自签名证书做 Authenticode 签名（`signing/README.md`）；
+**通用的自己动手签名流程**（OpenSSL 生成证书 → osslsigncode 签名 → 让本机信任）见
+[`signing/authenticode-guide.md`](signing/authenticode-guide.md)。
+
 > 注：部分内容可能由AI生成
 
 ## 许可
