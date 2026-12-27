@@ -22,6 +22,12 @@ PinyinIME.ico
 dict/pinyin.bin
 data/pinyin.bin
 
+# ===== 密钥（严禁提交）=====
+.github_token
+*.pfx
+*.key
+key.pem
+
 # ===== 下载的依赖与生成词库 =====
 source/dictbuild/python_deps/
 source/dictbuild/data/dict.txt
