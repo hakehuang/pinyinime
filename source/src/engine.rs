@@ -578,8 +578,11 @@ impl Engine {
             return false;
         }
         let mut c = Cur { b: &data, p: 4 };
-        let ver = c.u16();
-        let _flags = c.u16();
+        let Ok(ver) = c.u16() else { return false };
+        let _flags = match c.u16() {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
         let (snapshot, deltas): (&[u8], &[u8]) = match ver {
             // v1: legacy snapshot-only (no delta log)
             1 => (&data[8..], &[]),
@@ -588,8 +591,13 @@ impl Engine {
                 if data.len() < USER_DB_HEADER {
                     return false;
                 }
-                let snap_len = c.u32() as usize;
-                let snap_end = USER_DB_HEADER + snap_len;
+                let Ok(snap_len_u32) = c.u32() else {
+                    return false;
+                };
+                let snap_len = snap_len_u32 as usize;
+                let Some(snap_end) = USER_DB_HEADER.checked_add(snap_len) else {
+                    return false;
+                };
                 if snap_end > data.len() {
                     return false;
                 }
@@ -605,31 +613,45 @@ impl Engine {
     }
 
     /// Parse a snapshot section (gate weights + unigram + bigram) into self.
+    /// Returns false on any truncation instead of panicking.
     fn parse_snapshot(&mut self, bytes: &[u8]) -> bool {
         let mut c = Cur { b: bytes, p: 0 };
-        if c.u32() as usize != N_GATE {
-            return false;
+        match c.u32() {
+            Ok(v) if v as usize == N_GATE => {}
+            _ => return false,
         }
         let mut gate = [0.0f64; N_GATE];
         for g in gate.iter_mut() {
-            *g = f64::from_le_bytes(c.bytes(8).try_into().unwrap());
+            let Ok(b8) = c.bytes(8) else { return false };
+            *g = f64::from_le_bytes(b8.try_into().unwrap());
         }
         self.gate_w = gate;
 
-        let n_uni = c.u32() as usize;
+        let Ok(n_uni_u32) = c.u32() else { return false };
+        let n_uni = n_uni_u32 as usize;
+        if n_uni > c.rem() / 12 {
+            return false;
+        }
         for _ in 0..n_uni {
-            let id = c.u32();
-            let cnt = u64::from_le_bytes(c.bytes(8).try_into().unwrap());
+            let (Ok(id), Ok(b8)) = (c.u32(), c.bytes(8)) else {
+                return false;
+            };
+            let cnt = u64::from_le_bytes(b8.try_into().unwrap());
             if (id as usize) < self.user_uni.len() {
                 self.user_uni_total += cnt;
                 self.user_uni[id as usize] = cnt;
             }
         }
-        let n_bi = c.u32() as usize;
+        let Ok(n_bi_u32) = c.u32() else { return false };
+        let n_bi = n_bi_u32 as usize;
+        if n_bi > c.rem() / 16 {
+            return false;
+        }
         for _ in 0..n_bi {
-            let a = c.u32();
-            let b = c.u32();
-            let cnt = u64::from_le_bytes(c.bytes(8).try_into().unwrap());
+            let (Ok(a), Ok(b), Ok(b8)) = (c.u32(), c.u32(), c.bytes(8)) else {
+                return false;
+            };
+            let cnt = u64::from_le_bytes(b8.try_into().unwrap());
             *self.user_bi.entry((a, b)).or_insert(0) += cnt;
             *self.user_bi_total.entry(a).or_insert(0) += cnt;
         }
@@ -1575,23 +1597,39 @@ fn push_dedup(out: &mut Vec<Item>, seen: &mut std::collections::HashMap<u32, usi
 
 // ---------------- binary parsing ----------------
 
+/// Cursor over an untrusted byte buffer. Every accessor is bounds-checked and
+/// returns Err on truncation, so a corrupted or hostile dictionary / user-db
+/// file can never panic (index out of range) or over-allocate.
 struct Cur<'a> {
     b: &'a [u8],
     p: usize,
 }
 
 impl<'a> Cur<'a> {
-    fn u8(&mut self) -> u8 {
+    fn rem(&self) -> usize {
+        self.b.len().saturating_sub(self.p)
+    }
+    fn need(&self, n: usize) -> Result<(), String> {
+        if n <= self.rem() {
+            Ok(())
+        } else {
+            Err("truncated input".into())
+        }
+    }
+    fn u8(&mut self) -> Result<u8, String> {
+        self.need(1)?;
         let v = self.b[self.p];
         self.p += 1;
-        v
+        Ok(v)
     }
-    fn u16(&mut self) -> u16 {
+    fn u16(&mut self) -> Result<u16, String> {
+        self.need(2)?;
         let v = u16::from_le_bytes([self.b[self.p], self.b[self.p + 1]]);
         self.p += 2;
-        v
+        Ok(v)
     }
-    fn u32(&mut self) -> u32 {
+    fn u32(&mut self) -> Result<u32, String> {
+        self.need(4)?;
         let v = u32::from_le_bytes([
             self.b[self.p],
             self.b[self.p + 1],
@@ -1599,28 +1637,91 @@ impl<'a> Cur<'a> {
             self.b[self.p + 3],
         ]);
         self.p += 4;
-        v
+        Ok(v)
     }
-    fn bytes(&mut self, n: usize) -> &'a [u8] {
+    fn bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
+        self.need(n)?;
         let s = &self.b[self.p..self.p + n];
         self.p += n;
-        s
+        Ok(s)
+    }
+    /// Read `n` little-endian u32s. The count is checked against the remaining
+    /// bytes BEFORE the allocation, so a hostile count cannot reserve gigabytes.
+    fn vec_u32(&mut self, n: usize) -> Result<Vec<u32>, String> {
+        if n > self.rem() / 4 {
+            return Err("bad element count".into());
+        }
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            v.push(self.u32()?);
+        }
+        Ok(v)
+    }
+    fn vec_u16(&mut self, n: usize) -> Result<Vec<u16>, String> {
+        if n > self.rem() / 2 {
+            return Err("bad element count".into());
+        }
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            v.push(self.u16()?);
+        }
+        Ok(v)
     }
 }
 
-fn read_vec_u32(c: &mut Cur, n: usize) -> Vec<u32> {
-    let mut v = Vec::with_capacity(n);
-    for _ in 0..n {
-        v.push(c.u32());
+/// Cross-reference checks: every index stored in the file must land inside the
+/// array it points at, so the hot query paths (word-pool slicing, CSR child and
+/// posting ranges, bigram ranges) can never index out of bounds.
+fn validate_dict(d: &Dict) -> Result<(), String> {
+    let n_syl = d.syll.len();
+    let n_nodes = d.child_first.len();
+    let tc = d.child_syl.len();
+    for &s in &d.child_syl {
+        if s as usize >= n_syl {
+            return Err("child syllable index out of range".into());
+        }
     }
-    v
-}
-fn read_vec_u16(c: &mut Cur, n: usize) -> Vec<u16> {
-    let mut v = Vec::with_capacity(n);
-    for _ in 0..n {
-        v.push(c.u16());
+    for &n in &d.child_node {
+        if n as usize >= n_nodes {
+            return Err("child node index out of range".into());
+        }
     }
-    v
+    for i in 0..n_nodes {
+        let a = d.child_first[i] as usize;
+        let cnt = d.child_count[i] as usize;
+        if a > tc || cnt > tc - a {
+            return Err("child range out of range".into());
+        }
+        let pf = d.post_first[i] as usize;
+        let pc = d.post_count[i] as usize;
+        if pf > d.posts.len() || pc > d.posts.len() - pf {
+            return Err("posting range out of range".into());
+        }
+    }
+    let n_words = d.word_freq.len();
+    for p in &d.posts {
+        if p.word_id as usize >= n_words {
+            return Err("posting word id out of range".into());
+        }
+        let off = p.word_off as usize;
+        let nbytes = p.word_len as usize * 2;
+        if off > d.pool.len() || nbytes > d.pool.len() - off {
+            return Err("word pool slice out of range".into());
+        }
+    }
+    let np = d.bi_first.len();
+    for i in 0..np {
+        let a = d.bi_first[i] as usize;
+        let b = if i + 1 < np {
+            d.bi_first[i + 1] as usize
+        } else {
+            d.bi_pairs.len()
+        };
+        if a > b || b > d.bi_pairs.len() {
+            return Err("bigram range out of range".into());
+        }
+    }
+    Ok(())
 }
 
 fn parse_dict(data: &[u8]) -> Result<Dict, String> {
@@ -1628,62 +1729,74 @@ fn parse_dict(data: &[u8]) -> Result<Dict, String> {
         return Err("bad magic".into());
     }
     let mut c = Cur { b: data, p: 4 };
-    let _ver = c.u16();
-    let _flags = c.u16();
+    let _ver = c.u16()?;
+    let _flags = c.u16()?;
 
-    let n_syl = c.u32() as usize;
+    let n_syl = c.u32()? as usize;
+    if n_syl > c.rem() {
+        return Err("bad syllable count".into());
+    }
     let mut syll = Vec::with_capacity(n_syl);
     for _ in 0..n_syl {
-        let len = c.u8() as usize;
-        syll.push(String::from_utf8_lossy(c.bytes(len)).into_owned());
+        let len = c.u8()? as usize;
+        syll.push(String::from_utf8_lossy(c.bytes(len)?).into_owned());
     }
 
-    let n_nodes = c.u32() as usize;
-    let child_first = read_vec_u32(&mut c, n_nodes);
-    let child_count = read_vec_u16(&mut c, n_nodes);
-    let post_first = read_vec_u32(&mut c, n_nodes);
-    let post_count = read_vec_u16(&mut c, n_nodes);
-    let max_freq = read_vec_u32(&mut c, n_nodes);
+    let n_nodes = c.u32()? as usize;
+    let child_first = c.vec_u32(n_nodes)?;
+    let child_count = c.vec_u16(n_nodes)?;
+    let post_first = c.vec_u32(n_nodes)?;
+    let post_count = c.vec_u16(n_nodes)?;
+    let max_freq = c.vec_u32(n_nodes)?;
 
-    let tc = c.u32() as usize;
-    let child_syl = read_vec_u16(&mut c, tc);
-    let child_node = read_vec_u32(&mut c, tc);
+    let tc = c.u32()? as usize;
+    let child_syl = c.vec_u16(tc)?;
+    let child_node = c.vec_u32(tc)?;
 
-    let tp = c.u32() as usize;
+    let tp = c.u32()? as usize;
+    if tp > c.rem() / 15 {
+        return Err("bad posting count".into());
+    }
     let mut posts = Vec::with_capacity(tp);
     for _ in 0..tp {
-        let word_off = c.u32();
-        let word_len = c.u16();
-        let freq = c.u32();
-        let word_id = c.u32();
-        let flags = c.u8();
+        let word_off = c.u32()?;
+        let word_len = c.u16()?;
+        let freq = c.u32()?;
+        let word_id = c.u32()?;
+        let flags = c.u8()?;
         posts.push(Posting { word_off, word_len, freq, word_id, flags });
     }
 
-    let pool_n = c.u32() as usize;
-    let pool = c.bytes(pool_n).to_vec();
+    let pool_n = c.u32()? as usize;
+    let pool = c.bytes(pool_n)?.to_vec();
 
-    let w = c.u32() as usize;
-    let word_freq = read_vec_u32(&mut c, w);
+    let w = c.u32()? as usize;
+    let word_freq = c.vec_u32(w)?;
 
-    let np = c.u32() as usize;
+    let np = c.u32()? as usize;
+    if np > c.rem() / 12 {
+        return Err("bad bigram prev count".into());
+    }
     let mut bi_prev_id = Vec::with_capacity(np);
     let mut bi_prev_total = Vec::with_capacity(np);
     let mut bi_first = Vec::with_capacity(np);
-    let mut bi_pairs = Vec::new();
+    let mut bi_pairs: Vec<(u32, u32)> = Vec::new();
     for _ in 0..np {
-        bi_prev_id.push(c.u32());
-        bi_prev_total.push(c.u32());
+        bi_prev_id.push(c.u32()?);
+        bi_prev_total.push(c.u32()?);
         bi_first.push(bi_pairs.len() as u32);
-        let npr = c.u32() as usize;
+        let npr = c.u32()? as usize;
+        if npr > c.rem() / 8 {
+            return Err("bad bigram pair count".into());
+        }
         for _ in 0..npr {
-            let nid = c.u32();
-            let cnt = c.u32();
+            let nid = c.u32()?;
+            let cnt = c.u32()?;
             bi_pairs.push((nid, cnt));
         }
     }
 
-    Ok(Dict {
+    let dict = Dict {
         syll,
         child_first,
         child_count,
@@ -1699,7 +1812,9 @@ fn parse_dict(data: &[u8]) -> Result<Dict, String> {
         bi_prev_total,
         bi_first,
         bi_pairs,
-    })
+    };
+    validate_dict(&dict)?;
+    Ok(dict)
 }
 
 impl Dict {

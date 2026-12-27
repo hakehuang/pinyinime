@@ -144,4 +144,46 @@ fn user_learning_boosts() {
         assert_eq!(texts1.first().map(|s| s.as_str()), Some(it.text.as_str()));
     }
 }
+#[test]
+fn truncated_dict_is_rejected_without_panic() {
+    // a cut-off dictionary file must fail cleanly (Err), never panic or over-allocate
+    let src = std::env::var("IME_DICT").unwrap_or_else(|_| "../data/pinyin.bin".into());
+    let full = std::fs::read(&src).expect("dict to corrupt");
+    let dir = std::env::temp_dir().join("ime_trunc_dict_test");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let cuts = [0usize, 4, 8, 64, 1024, full.len() / 3, full.len() / 2, full.len() - 1];
+    for (i, cut) in cuts.iter().enumerate() {
+        let p = dir.join(format!("trunc_{i}.bin"));
+        std::fs::write(&p, &full[..*cut]).unwrap();
+        assert!(
+            Engine::load(&p).is_err(),
+            "truncated dict ({cut} bytes) must be rejected, not panic"
+        );
+    }
+}
+
+#[test]
+fn hostile_dict_counts_are_rejected_without_allocating() {
+    // valid header + an absurd element count: must be rejected without trying to
+    // reserve gigabytes (the count is bounded by the remaining bytes first)
+    let dir = std::env::temp_dir().join("ime_hostile_dict_test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("hostile_count.bin");
+
+    let mut b = Vec::new();
+    b.extend_from_slice(b"PIME");
+    b.extend_from_slice(&1u16.to_le_bytes()); // version
+    b.extend_from_slice(&0u16.to_le_bytes()); // flags
+    b.extend_from_slice(&1u32.to_le_bytes()); // n_syl
+    b.push(0u8); // one empty syllable
+    b.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // n_nodes = 4 billion
+    b.resize(b.len() + 16, 0); // a few trailing bytes
+    std::fs::write(&p, &b).unwrap();
+
+    assert!(
+        Engine::load(&p).is_err(),
+        "hostile element count must be rejected, not allocated"
+    );
+}
 // 注：部分内容可能由AI生成

@@ -232,4 +232,32 @@ fn legacy_plaintext_user_db_still_loads() {
     let bytes = std::fs::read(&db).unwrap();
     assert_eq!(&bytes[..4], b"PUDE", "re-save must encrypt the file");
 }
+#[test]
+fn truncated_user_db_does_not_panic() {
+    // plaintext PUDB v2 whose snapshot claims 5 unigram entries but carries no data:
+    // must be rejected cleanly and fall back to an empty model, never panic
+    let dir = std::env::temp_dir().join("ime_trunc_db_test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("user.db");
+    let _ = std::fs::remove_file(&db);
+
+    let mut snap = Vec::new();
+    snap.extend_from_slice(&4u32.to_le_bytes()); // N_GATE
+    for _ in 0..4 {
+        snap.extend_from_slice(&0.0f64.to_le_bytes());
+    }
+    snap.extend_from_slice(&5u32.to_le_bytes()); // n_uni = 5, but nothing follows
+
+    let mut file = Vec::new();
+    file.extend_from_slice(b"PUDB");
+    file.extend_from_slice(&2u16.to_le_bytes());
+    file.extend_from_slice(&0u16.to_le_bytes());
+    file.extend_from_slice(&(snap.len() as u32).to_le_bytes());
+    file.extend_from_slice(&snap);
+    std::fs::write(&db, &file).unwrap();
+
+    let mut eng = engine();
+    eng.load_user_model(&db); // must not panic
+    assert_eq!(eng.gate_weights(), [0.0; 4], "should fall back to an empty model");
+}
 // 注：部分内容可能由AI生成

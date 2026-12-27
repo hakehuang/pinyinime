@@ -192,8 +192,13 @@ fn debug_log(line: String) {
     }
 }
 
+/// UTF-16 with a trailing NUL. Note: the NUL matters — it is passed straight to
+/// Win32 APIs (SetDlgItemTextW, CreateWindowExW) that read until NUL, so a
+/// missing terminator would read past the end of this buffer.
 fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().collect()
+    let mut v: Vec<u16> = s.encode_utf16().collect();
+    v.push(0);
+    v
 }
 
 /// While PinyinIME is in Chinese mode, force the foreground thread's system
@@ -694,7 +699,7 @@ fn ensure_debug_window() {
         );
         let edit = CreateWindowExW(
             0,
-            to_wide_null("EDIT\0").as_ptr(),
+            to_wide_null("EDIT").as_ptr(),
             std::ptr::null(),
             ((WS_CHILD | windows_sys::Win32::UI::WindowsAndMessaging::WS_VISIBLE) as u32
                 | ES_MULTILINE as u32
