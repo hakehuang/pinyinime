@@ -27,7 +27,11 @@ build_dict.py 自动发现（文件名匹配 corpus_*.txt），用于统计相�
 授权提示
 - 这两份语料来自公开的《人民日报》标注语料（北京大学计算语言学研究所等发布），
   其版权与使用条款归原发布方所有，不属于本项目 Apache-2.0 许可的覆盖范围；
-- 本项目自己的代码与文档采用 Apache License 2.0，见仓库根目录 LICENSE。
+- 本项目自己的代码与文档采用 Apache License 2.0，见仓库根目录 LICENSE；
+- 由本语料统计派生的 bigram 段会随 `dict/pinyin.bin` 进入发布包——**若公开再分发该词库，
+  应视为在分发受限语料的统计派生物**：请在发布说明中标注「bigram 段派生自 1998 人民日报
+  标注语料，仅供研究/自用」，或改用**无 bigram / 纯开放语料版**词库（构建时不放
+  `corpus_*.txt` 即可）。第三方组件与数据许可汇总见仓库根目录 `THIRD_PARTY_NOTICES.md`。
 
 Copyright (c) 2026 Hake Huang <hakehuang@gmail.com>
 author : Hake Huang <hakehuang@gmail.com> zephyrtos.cn working group. all rights reserved.

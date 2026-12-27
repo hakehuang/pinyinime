@@ -39,6 +39,8 @@ source/vendor/
 # 1998 人民日报标注语料用于 bigram 训练，来源与格式见
 # source/dictbuild/data/语料说明.txt
 source/dictbuild/data/corpus_*.txt
+# 由语料派生的评测集（含人民日报句子），不入库
+docs/eval/eval_set.tsv
 # ===== Python / 系统杂项 =====
 __pycache__/
 *.pyc
