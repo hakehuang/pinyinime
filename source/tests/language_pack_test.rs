@@ -8,57 +8,7 @@
 // dictionary / lattice / Viterbi / correction stack is reused unchanged; only
 // the LanguagePack trait impl differs.
 
-use ime_engine::{engine_from_words, Engine, LanguagePack, PinyinPack};
-
-/// Cantonese Jyutping: input alphabet = a-z + tone digits 1-6; segmentation
-/// drops the tone digits; fuzzy table = n/l and -n/-ng.
-struct JyutpingPack;
-
-impl LanguagePack for JyutpingPack {
-    fn name(&self) -> &'static str {
-        "cantonese-jyutping"
-    }
-
-    fn is_input_byte(&self, b: u8) -> bool {
-        matches!(b, b'a'..=b'z' | b'1'..=b'6')
-    }
-
-    fn segment(&self, input: &str) -> (Vec<u8>, Vec<usize>) {
-        let mut out = Vec::new();
-        let mut bounds = Vec::new();
-        for b in input.bytes() {
-            match b {
-                b'a'..=b'z' => out.push(b),
-                b'1'..=b'6' => {} // tone digits are not part of the spelling
-                b'\'' => {
-                    if !out.is_empty() {
-                        bounds.push(out.len());
-                    }
-                }
-                _ => {}
-            }
-        }
-        (out, bounds)
-    }
-
-    fn fuzzy_variants(&self, syllable: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        if let Some(rest) = syllable.strip_prefix('n') {
-            out.push(format!("l{rest}"));
-        }
-        if let Some(rest) = syllable.strip_prefix('l') {
-            out.push(format!("n{rest}"));
-        }
-        if syllable.ends_with('n') {
-            let base = &syllable[..syllable.len() - 1];
-            out.push(format!("{base}ng"));
-        } else if syllable.ends_with("ng") {
-            let base = &syllable[..syllable.len() - 2];
-            out.push(format!("{base}n"));
-        }
-        out
-    }
-}
+use ime_engine::{engine_from_words, language_pack_by_name, Engine, JyutpingPack, LanguagePack, PinyinPack};
 
 fn best(eng: &Engine, input: &str) -> String {
     eng.decode_best(input)
@@ -104,5 +54,14 @@ fn pinyin_pack_is_the_shipped_default() {
     assert!(v.contains(&"zhan".to_string()), "{v:?}");
     assert!(v.contains(&"zan".to_string()), "{v:?}");
     assert_eq!(p.segment("xi'an"), (b"xian".to_vec(), vec![2]));
+}
+
+#[test]
+fn language_name_resolves_to_pack() {
+    assert_eq!(language_pack_by_name("pinyin").unwrap().name(), "mandarin-pinyin");
+    assert_eq!(language_pack_by_name("zh").unwrap().name(), "mandarin-pinyin");
+    assert_eq!(language_pack_by_name("Jyutping").unwrap().name(), "cantonese-jyutping");
+    assert_eq!(language_pack_by_name("yue").unwrap().name(), "cantonese-jyutping");
+    assert!(language_pack_by_name("klingon").is_none());
 }
 // 注：部分内容可能由AI生成

@@ -534,6 +534,68 @@ impl LanguagePack for PinyinPack {
     }
 }
 
+/// Cantonese Jyutping — a second language pack shipped as the reference
+/// second-language implementation. Input alphabet = a-z plus tone digits 1-6;
+/// segmentation drops the tone digits; fuzzy table = n/l and -n/-ng.
+pub struct JyutpingPack;
+
+impl LanguagePack for JyutpingPack {
+    fn name(&self) -> &'static str {
+        "cantonese-jyutping"
+    }
+
+    fn is_input_byte(&self, b: u8) -> bool {
+        matches!(b, b'a'..=b'z' | b'1'..=b'6')
+    }
+
+    fn segment(&self, input: &str) -> (Vec<u8>, Vec<usize>) {
+        let mut out = Vec::new();
+        let mut bounds = Vec::new();
+        for b in input.bytes() {
+            match b {
+                b'a'..=b'z' => out.push(b),
+                b'1'..=b'6' => {} // tone digits are not part of the spelling
+                b'\'' => {
+                    if !out.is_empty() {
+                        bounds.push(out.len());
+                    }
+                }
+                _ => {}
+            }
+        }
+        (out, bounds)
+    }
+
+    fn fuzzy_variants(&self, syllable: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(rest) = syllable.strip_prefix('n') {
+            out.push(format!("l{rest}"));
+        }
+        if let Some(rest) = syllable.strip_prefix('l') {
+            out.push(format!("n{rest}"));
+        }
+        if syllable.ends_with('n') {
+            let base = &syllable[..syllable.len() - 1];
+            out.push(format!("{base}ng"));
+        } else if syllable.ends_with("ng") {
+            let base = &syllable[..syllable.len() - 2];
+            out.push(format!("{base}n"));
+        }
+        out
+    }
+}
+
+/// Resolve a language name (a dict file stem, e.g. `pinyin` / `jyutping`) to its
+/// language pack. A few friendly aliases are accepted. Returns `None` when the
+/// name is not a language this build knows how to decode.
+pub fn language_pack_by_name(name: &str) -> Option<Box<dyn LanguagePack + Send + Sync>> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "pinyin" | "mandarin" | "mandarin-pinyin" | "zh" => Some(Box::new(PinyinPack)),
+        "jyutping" | "cantonese" | "cantonese-jyutping" | "yue" => Some(Box::new(JyutpingPack)),
+        _ => None,
+    }
+}
+
 pub struct Engine {
     dict: Dict,
     pack: Box<dyn LanguagePack + Send + Sync>,
@@ -601,6 +663,15 @@ impl Engine {
     /// ids, so base ids are unchanged and the user model stays compatible.
     /// A missing or unreadable extension is ignored (base still loads).
     pub fn load_with_ext(base_path: &Path, ext_path: &Path) -> Result<Self, String> {
+        Self::load_with_ext_pack(base_path, ext_path, Box::new(PinyinPack))
+    }
+
+    /// Same as `load_with_ext`, but decode with an explicit language pack.
+    pub fn load_with_ext_pack(
+        base_path: &Path,
+        ext_path: &Path,
+        pack: Box<dyn LanguagePack + Send + Sync>,
+    ) -> Result<Self, String> {
         let base_data = fs::read(base_path).map_err(|e| format!("read {:?}: {e}", base_path))?;
         let base = parse_dict(&base_data)?;
         let dict = if ext_path.exists() {
@@ -617,7 +688,7 @@ impl Engine {
         } else {
             base
         };
-        Ok(Self::from_dict(dict))
+        Ok(Self::with_pack(dict, pack))
     }
 
     fn from_dict(dict: Dict) -> Self {

@@ -10,7 +10,7 @@
 
 #![cfg(windows)]
 
-use crate::engine::{Engine, Item};
+use crate::engine::{language_pack_by_name, Engine, Item};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -73,6 +73,8 @@ struct App {
     state: State,
     hwnd: HWND,
     dict_dir: PathBuf,
+    /// Active language name (a dict file stem, e.g. "pinyin" / "jyutping").
+    lang: String,
 }
 
 static APP: Mutex<Option<App>> = Mutex::new(None);
@@ -235,6 +237,10 @@ unsafe fn ensure_ime_english() {
 const MOD_ALT: u32 = 0x1;
 const MOD_CONTROL: u32 = 0x2;
 const MF_CHECKED: u32 = 0x8;
+const MF_STRING: u32 = 0x0;
+const MF_POPUP: u32 = 0x10;
+// Language submenu ids occupy [MENU_LANG_BASE, MENU_LANG_BASE + 100).
+const MENU_LANG_BASE: isize = 1100;
 
 const WM_APP_UPDATE: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
@@ -272,6 +278,148 @@ fn punct_char(vk: u32, shift: bool, quote_open: &mut bool) -> Option<Vec<u16>> {
 }
 
 // ---------------------------------------------------------------------------
+// language switching
+
+/// Per-language user-model file. The default language keeps the historical
+/// `user.db` name; other languages get their own `user.<lang>.db` so word ids
+/// from one dictionary never load into another.
+fn user_db_path(dir: &std::path::Path, lang: &str) -> PathBuf {
+    if lang == "pinyin" {
+        dir.join("user.db")
+    } else {
+        dir.join(format!("user.{lang}.db"))
+    }
+}
+
+fn lang_label(lang: &str) -> &str {
+    match lang {
+        "pinyin" => "中文拼音",
+        "jyutping" => "粤语拼音 (Jyutping)",
+        other => other,
+    }
+}
+
+/// Languages selectable from the tray menu: every `dict/<lang>.bin` whose stem
+/// resolves to a known language pack. `pinyin` sorts first.
+fn avail_languages(dir: &std::path::Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir.join("dict")) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("bin") {
+                continue;
+            }
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                if language_pack_by_name(stem).is_some() && !out.iter().any(|x| x == stem) {
+                    out.push(stem.to_string());
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        let ka = if a == "pinyin" { 0 } else { 1 };
+        let kb = if b == "pinyin" { 0 } else { 1 };
+        ka.cmp(&kb).then(a.cmp(b))
+    });
+    out
+}
+
+/// Resolve the persisted language (lang.txt) against the available dicts,
+/// falling back to the built-in default `pinyin`.
+fn resolve_startup_lang(dir: &std::path::Path) -> String {
+    let saved = std::fs::read_to_string(dir.join("lang.txt"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(lang) = saved {
+        if language_pack_by_name(&lang).is_some() && dir.join("dict").join(format!("{lang}.bin")).exists() {
+            return lang;
+        }
+    }
+    "pinyin".to_string()
+}
+
+fn switch_language(hwnd: HWND, lang: String) {
+    let dir = match APP.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(a) => a.dict_dir.clone(),
+        None => return,
+    };
+    if APP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|a| a.lang == lang)
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let pack = match language_pack_by_name(&lang) {
+        Some(p) => p,
+        None => return,
+    };
+    let base = dir.join("dict").join(format!("{lang}.bin"));
+    let ext = dir.join("data").join(format!("{lang}.bin"));
+    let mut engine = match Engine::load_with_pack(&base, pack) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("switch language {lang} failed: {e}");
+            return;
+        }
+    };
+    engine.load_user_model(&user_db_path(&dir, &lang));
+    {
+        let mut guard = APP.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(app) = guard.as_mut() {
+            if app.state.commits_since_save > 0 {
+                let old_db = user_db_path(&app.dict_dir, &app.lang);
+                app.engine.save_user_model(&old_db);
+            }
+            app.engine = engine;
+            app.lang = lang.clone();
+            app.state.buffer.clear();
+            app.state.items.clear();
+            app.state.page = 0;
+            app.state.commits_since_save = 0;
+        }
+    }
+    let _ = std::fs::write(dir.join("lang.txt"), &lang);
+    if ext.exists() {
+        spawn_ext_merge(base, ext, lang.clone());
+    }
+    unsafe { wm::PostMessageW(hwnd, WM_APP_UPDATE, 0, 0) };
+}
+
+/// Load base + extension with `lang`'s pack on a background thread and hot-swap
+/// the merged engine in, only if the language is still active when it finishes.
+fn spawn_ext_merge(base: PathBuf, ext: PathBuf, lang: String) {
+    std::thread::spawn(move || {
+        let pack = match language_pack_by_name(&lang) {
+            Some(p) => p,
+            None => return,
+        };
+        match Engine::load_with_ext_pack(&base, &ext, pack) {
+            Ok(mut merged) => {
+                let hwnd = {
+                    let mut guard = APP.lock().unwrap_or_else(|e| e.into_inner());
+                    match guard.as_mut() {
+                        Some(app) if app.lang == lang => {
+                            merged.transfer_user_model_from(&app.engine);
+                            app.engine = merged;
+                            Some(app.hwnd)
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(hwnd) = hwnd {
+                    unsafe { wm::PostMessageW(hwnd, WM_APP_UPDATE, 0, 0) };
+                }
+            }
+            Err(e) => eprintln!("ext dict merge failed: {e}"),
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
 // entry
 
 pub fn run() {
@@ -293,16 +441,20 @@ pub fn run() {
 
         let exe = exe_path();
         let dir = exe.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf();
-        // dict/pinyin.bin is the always-loaded default; data/pinyin.bin is an
+        // Language selection: persisted in lang.txt (default "pinyin").
+        // dict/<lang>.bin is the always-loaded base; data/<lang>.bin is an
         // optional extension merged in the background (two-stage load).
-        let dict_path = dir.join("dict").join("pinyin.bin");
-        let ext_path = dir.join("data").join("pinyin.bin");
+        let lang = resolve_startup_lang(&dir);
+        let dict_path = dir.join("dict").join(format!("{lang}.bin"));
+        let ext_path = dir.join("data").join(format!("{lang}.bin"));
         // Stage 1: load the base dict synchronously so the IME is ready fast.
-        let engine = match Engine::load(&dict_path) {
+        let pack = language_pack_by_name(&lang)
+            .unwrap_or_else(|| Box::new(crate::engine::PinyinPack));
+        let engine = match Engine::load_with_pack(&dict_path, pack) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("FATAL: cannot load dict {:?}: {}", dict_path, e);
-                MessageBoxSimple("词典 dict/pinyin.bin 加载失败");
+                MessageBoxSimple(&format!("词典 dict/{lang}.bin 加载失败"));
                 return;
             }
         };
@@ -319,8 +471,9 @@ pub fn run() {
             },
             hwnd: 0,
             dict_dir: dir.clone(),
+            lang: lang.clone(),
         };
-        app.engine.load_user_model(&dir.join("user.db"));
+        app.engine.load_user_model(&user_db_path(&dir, &lang));
 
         let class_name: Vec<u16> = "PinyinIME_Cand\0".encode_utf16().collect();
         let mut wc: WNDCLASSW = std::mem::zeroed();
@@ -377,21 +530,7 @@ pub fn run() {
         // Stage 2: merge the extension dict on a background thread and hot-swap
         // it into the running engine when ready (startup stays snappy).
         if ext_path.exists() {
-            let base = dict_path.clone();
-            let ext = ext_path.clone();
-            std::thread::spawn(move || match Engine::load_with_ext(&base, &ext) {
-                Ok(mut merged) => {
-                    let mut guard = APP.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(app) = guard.as_mut() {
-                        merged.transfer_user_model_from(&app.engine);
-                        app.engine = merged;
-                        let hwnd = app.hwnd;
-                        drop(guard);
-                        unsafe { wm::PostMessageW(hwnd, WM_APP_UPDATE, 0, 0) };
-                    }
-                }
-                Err(e) => eprintln!("ext dict merge failed: {e}"),
-            });
+            spawn_ext_merge(dict_path.clone(), ext_path.clone(), lang.clone());
         }
 
         SetTimer(hwnd, TIMER_SAVE, 30_000, None);
@@ -409,7 +548,7 @@ pub fn run() {
 
         let mut guard = APP.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(app) = guard.as_mut() {
-            app.engine.save_user_model(&app.dict_dir.join("user.db"));
+            app.engine.save_user_model(&user_db_path(&app.dict_dir, &app.lang));
         }
 
         CloseHandle(single_mutex);
@@ -607,6 +746,17 @@ unsafe extern "system" fn wnd_proc(
             } else if id == MENU_EXIT {
                 debug_log("exit requested".into());
                 DestroyWindow(hwnd);
+            } else if id >= MENU_LANG_BASE && id < MENU_LANG_BASE + 100 {
+                let idx = (id - MENU_LANG_BASE) as usize;
+                let langs = APP
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(|a| avail_languages(&a.dict_dir))
+                    .unwrap_or_default();
+                if let Some(lang) = langs.get(idx) {
+                    switch_language(hwnd, lang.clone());
+                }
             }
             0
         }
@@ -639,7 +789,7 @@ unsafe extern "system" fn wnd_proc(
                 let mut guard = APP.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(app) = guard.as_mut() {
                     if app.state.commits_since_save > 0 {
-                        app.engine.save_user_model(&app.dict_dir.join("user.db"));
+                        app.engine.save_user_model(&user_db_path(&app.dict_dir, &app.lang));
                         app.state.commits_since_save = 0;
                     }
                 }
@@ -676,7 +826,7 @@ unsafe extern "system" fn wnd_proc(
         WM_DESTROY => {
             let mut guard = APP.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(app) = guard.as_mut() {
-                app.engine.save_user_model(&app.dict_dir.join("user.db"));
+                app.engine.save_user_model(&user_db_path(&app.dict_dir, &app.lang));
             }
             wm::PostQuitMessage(0);
             0
@@ -697,18 +847,31 @@ unsafe extern "system" fn wnd_proc(
 
 unsafe fn show_tray_menu(hwnd: HWND) {
     let menu = CreatePopupMenu();
-    let enabled = APP
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|a| a.state.enabled)
-        .unwrap_or(false);
+    let (enabled, dict_dir, cur_lang) = {
+        let guard = APP.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(a) => (a.state.enabled, a.dict_dir.clone(), a.lang.clone()),
+            None => (false, PathBuf::new(), String::new()),
+        }
+    };
     let dbg = debug_on();
     let t0: Vec<u16> = "调试模式\0".encode_utf16().collect();
     let t1: Vec<u16> = if enabled { "关闭中文输入\0" } else { "开启中文输入\0" }.encode_utf16().collect();
     let t2: Vec<u16> = "退出\0".encode_utf16().collect();
     AppendMenuW(menu, MF_CHECKED * dbg as u32, MENU_DEBUG as usize, t0.as_ptr());
     AppendMenuW(menu, 0, MENU_TOGGLE as usize, t1.as_ptr());
+
+    // Language submenu: one radio entry per available dict/<lang>.bin.
+    let langs = avail_languages(&dict_dir);
+    let sub = CreatePopupMenu();
+    for (i, lang) in langs.iter().enumerate() {
+        let label: Vec<u16> = format!("{}\0", lang_label(lang)).encode_utf16().collect();
+        let flags = MF_STRING | if *lang == cur_lang { MF_CHECKED } else { 0 };
+        AppendMenuW(sub, flags, (MENU_LANG_BASE as usize) + i, label.as_ptr());
+    }
+    let sub_label: Vec<u16> = "切换语言\0".encode_utf16().collect();
+    AppendMenuW(menu, MF_POPUP | MF_STRING, sub as usize, sub_label.as_ptr());
+
     AppendMenuW(menu, 0, MENU_EXIT as usize, t2.as_ptr());
     let mut pt: POINT = std::mem::zeroed();
     GetCursorPos(&mut pt);

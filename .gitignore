@@ -11,6 +11,10 @@ user.db
 user.db.bak
 user.db.unreadable
 user.db.*.tmp
+user.*.db
+user.*.db.bak
+user.*.db.unreadable
+lang.txt
 user_uni.txt
 user_bi.txt
 user_gate.txt
@@ -19,8 +23,8 @@ debug.log
 # ===== 发布/生成产物（可重新构建或生成）=====
 PinyinIME.exe
 PinyinIME.ico
-dict/pinyin.bin
-data/pinyin.bin
+dict/*.bin
+data/*.bin
 
 # ===== 密钥（严禁提交）=====
 .github_token
