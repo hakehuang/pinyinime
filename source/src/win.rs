@@ -419,7 +419,7 @@ unsafe fn add_tray_icon(hwnd: HWND) {
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_APP_TRAY;
     nid.hIcon = wm::LoadIconW(0, IDI_APPLICATION);
-    let tip: Vec<u16> = "拼音IME - Shift切换中英\0".encode_utf16().collect();
+    let tip: Vec<u16> = "拼音IME - Ctrl+Alt+Shift 切换中英\0".encode_utf16().collect();
     let (a, _) = nid.szTip.split_at_mut(tip.len());
     a.copy_from_slice(&tip);
     // At logon / right after Explorer restarts the taskbar may not be ready;
