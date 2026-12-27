@@ -9,6 +9,7 @@ target/
 # ===== 运行时用户数据（自学习，本地生成，勿提交）=====
 user.db
 user.db.bak
+user.db.unreadable
 user.db.*.tmp
 user_uni.txt
 user_bi.txt

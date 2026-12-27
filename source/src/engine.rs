@@ -232,22 +232,117 @@ const USER_K_HALF: f64 = 2000.0; // history volume at the ramp midpoint
 
 // user-model database (single binary file, replaces user_uni.txt/user_bi.txt/user_gate.txt)
 //
-// Layout (version 2):
+// Plaintext layout (version 2, still accepted on load for migration):
 //   [magic "PUDB"][u16 ver=2][u16 flags][u32 snapshot_len]
 //   [snapshot: gate + unigram + bigram]        (snapshot_len bytes)
-//   [append-only delta records ...]            (rest of file; see LOG_* tags)
+//   [optional delta records ...]               (legacy append-only log; see LOG_*)
 //
-// Saving appends only the deltas learned since the last flush; when the delta
-// section grows past USER_DB_COMPACT_BYTES the file is rewritten as a fresh
-// snapshot (KV-cache-style: in-memory state is the cache, the file is the log).
+// On-disk layout written today: the whole plaintext above is encrypted with
+// Windows DPAPI (bound to the current user) and stored as
+//   [magic "PUDE"][DPAPI blob]
+// so the file cannot be read by another user or on another machine. Saves
+// rewrite the full snapshot (a DPAPI blob cannot be appended to).
 const USER_DB_MAGIC: &[u8; 4] = b"PUDB";
+const USER_DB_ENC_MAGIC: &[u8; 4] = b"PUDE"; // DPAPI-protected wrapper
 const USER_DB_VERSION: u16 = 2;
 const USER_DB_HEADER: usize = 12; // magic(4) + ver(2) + flags(2) + snapshot_len(4)
 
 const LOG_UNI: u8 = 1;   // + u32 word_id            -> user_uni[word_id] += 1
 const LOG_BI: u8 = 2;    // + u32 prev, u32 next     -> user_bi[(prev,next)] += 1
 const LOG_GATE: u8 = 3;  // + 4*f64                 -> set gate_w
-const USER_DB_COMPACT_BYTES: usize = 256 * 1024;
+
+/// Encrypt the plaintext user-model bytes for the current Windows user (DPAPI,
+/// no UI prompt). Falls back to plaintext if DPAPI is unavailable.
+fn encode_user_db(plain: &[u8]) -> Vec<u8> {
+    match dpapi::protect(plain) {
+        Some(blob) => {
+            let mut buf = Vec::with_capacity(4 + blob.len());
+            buf.extend_from_slice(USER_DB_ENC_MAGIC);
+            buf.extend_from_slice(&blob);
+            buf
+        }
+        None => plain.to_vec(),
+    }
+}
+
+/// Undo `encode_user_db`: PUDE -> DPAPI decrypt, PUDB (legacy) -> as-is.
+fn decode_user_db(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() >= 4 && &data[..4] == USER_DB_ENC_MAGIC {
+        dpapi::unprotect(&data[4..])
+    } else {
+        Some(data.to_vec())
+    }
+}
+
+/// Windows DPAPI (CryptProtectData / CryptUnprotectData), default scope =
+/// current user on this machine. Off-Windows it degrades to identity.
+#[cfg(windows)]
+mod dpapi {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    pub fn protect(data: &[u8]) -> Option<Vec<u8>> {
+        unsafe {
+            let input = CRYPT_INTEGER_BLOB {
+                cbData: data.len() as u32,
+                pbData: data.as_ptr() as *mut u8,
+            };
+            let mut out: CRYPT_INTEGER_BLOB = std::mem::zeroed();
+            let ok = CryptProtectData(
+                &input,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            );
+            if ok == 0 || out.pbData.is_null() {
+                return None;
+            }
+            let blob = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+            LocalFree(out.pbData as _);
+            Some(blob)
+        }
+    }
+
+    pub fn unprotect(blob: &[u8]) -> Option<Vec<u8>> {
+        unsafe {
+            let input = CRYPT_INTEGER_BLOB {
+                cbData: blob.len() as u32,
+                pbData: blob.as_ptr() as *mut u8,
+            };
+            let mut out: CRYPT_INTEGER_BLOB = std::mem::zeroed();
+            let ok = CryptUnprotectData(
+                &input,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            );
+            if ok == 0 || out.pbData.is_null() {
+                return None;
+            }
+            let data = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+            LocalFree(out.pbData as _);
+            Some(data)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod dpapi {
+    pub fn protect(data: &[u8]) -> Option<Vec<u8>> {
+        Some(data.to_vec())
+    }
+    pub fn unprotect(blob: &[u8]) -> Option<Vec<u8>> {
+        Some(blob.to_vec())
+    }
+}
 
 /// Atomically replace `path` with `data`:
 ///   1. write to a pid-unique temp file in the SAME directory;
@@ -277,20 +372,6 @@ fn atomic_write(path: &Path, data: &[u8]) -> bool {
 
     if fs::rename(&tmp, path).is_err() {
         let _ = fs::remove_file(&tmp);
-        return false;
-    }
-    true
-}
-
-/// Append `data` to the end of `path` and fsync. A crash mid-append leaves a
-/// truncated trailing record, which the loader detects and ignores.
-fn append_bytes(path: &Path, data: &[u8]) -> bool {
-    use std::io::Write as _;
-    let mut f = match fs::OpenOptions::new().create(true).append(true).open(path) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    if f.write_all(data).is_err() || f.sync_all().is_err() {
         return false;
     }
     true
@@ -349,9 +430,6 @@ pub struct Engine {
     // hot bigram lookups reuse one binary search across all successors of the
     // same context (sunpinyin-style "backoff pointer").
     bi_prev_cache: std::cell::Cell<(u32, i64)>,
-    // --- append-only delta log (kv-cache style WAL) ---
-    pending_log: Vec<u8>,       // serialized deltas not yet flushed to disk
-    flushed_delta_bytes: usize, // delta bytes already appended since last compaction
 }
 
 pub const N_GATE: usize = 4;
@@ -424,8 +502,6 @@ impl Engine {
             gate_w: [0.0; N_GATE],
             last_wid: None,
             bi_prev_cache: std::cell::Cell::new((0, -2)),
-            pending_log: Vec::new(),
-            flushed_delta_bytes: 0,
         };
         eng.recompute_ln_eff();
         eng.compute_max_ln();
@@ -444,8 +520,6 @@ impl Engine {
         self.user_bi_total = other.user_bi_total.clone();
         self.gate_w = other.gate_w;
         self.last_wid = other.last_wid;
-        self.pending_log = other.pending_log.clone();
-        self.flushed_delta_bytes = other.flushed_delta_bytes;
         self.recompute_ln_eff();
         self.compute_max_ln();
     }
@@ -461,9 +535,15 @@ impl Engine {
         let bak = db_path.with_extension("db.bak");
         if bak.exists() && self.load_user_db(&bak) {
             let _ = fs::remove_file(db_path);
-            self.flushed_delta_bytes = 0;
             self.recompute_ln_eff();
             return;
+        }
+        // Neither primary nor backup is readable. Keep the primary aside as
+        // `user.db.unreadable` so a fresh save cannot clobber it — a DPAPI blob
+        // copied from another Windows user/machine can never be decrypted here,
+        // and overwriting it would lose that data for good.
+        if db_path.exists() {
+            let _ = fs::rename(db_path, db_path.with_extension("db.unreadable"));
         }
         // One-time migration from the legacy three text files, then persist
         // in the new binary format and remove the legacy files.
@@ -482,11 +562,17 @@ impl Engine {
     }
 
     /// Load the single binary user-model database. Returns false if absent or
-    /// unreadable, so the caller can fall back to legacy files.
+    /// unreadable, so the caller can fall back to legacy files. A DPAPI-wrapped
+    /// file ("PUDE") is decrypted first; plaintext "PUDB" files still load.
     fn load_user_db(&mut self, db_path: &Path) -> bool {
-        let data = match fs::read(db_path) {
+        let raw = match fs::read(db_path) {
             Ok(d) => d,
             Err(_) => return false,
+        };
+        // decrypt (PUDE -> PUDB); unknown/undecryptable content fails here
+        let data = match decode_user_db(&raw) {
+            Some(d) => d,
+            None => return false,
         };
         if data.len() < 8 || &data[..4] != USER_DB_MAGIC {
             return false;
@@ -514,7 +600,6 @@ impl Engine {
         if !self.parse_snapshot(snapshot) {
             return false;
         }
-        self.flushed_delta_bytes = deltas.len();
         self.replay_deltas(deltas);
         true
     }
@@ -713,35 +798,12 @@ impl Engine {
             let bak = db_path.with_extension("db.bak");
             let _ = fs::copy(db_path, &bak);
         }
-        if db_path.exists() {
-            // append only the deltas learned since the last flush (O(deltas))
-            if !self.pending_log.is_empty() {
-                if !append_bytes(db_path, &self.pending_log) {
-                    return false;
-                }
-                self.flushed_delta_bytes += self.pending_log.len();
-                self.pending_log.clear();
-            }
-            // compact: rewrite as a fresh snapshot once the log grows too big
-            if self.flushed_delta_bytes > USER_DB_COMPACT_BYTES {
-                let snapshot = self.serialize_snapshot();
-                if !atomic_write(db_path, &self.build_file(&snapshot, &[])) {
-                    return false;
-                }
-                self.flushed_delta_bytes = 0;
-            }
-            true
-        } else {
-            // first write: the snapshot IS the current state, so the pending
-            // deltas are already baked in and must not be appended again.
-            let snapshot = self.serialize_snapshot();
-            self.pending_log.clear();
-            if !atomic_write(db_path, &self.build_file(&snapshot, &[])) {
-                return false;
-            }
-            self.flushed_delta_bytes = 0;
-            true
-        }
+        // DPAPI blobs cannot be appended to, so every save writes a fresh
+        // snapshot (the current state) and encrypts the whole file.
+        let snapshot = self.serialize_snapshot();
+        let plain = self.build_file(&snapshot, &[]);
+        let bytes = encode_user_db(&plain);
+        atomic_write(db_path, &bytes)
     }
 
     fn serialize_snapshot(&self) -> Vec<u8> {
@@ -786,35 +848,15 @@ impl Engine {
         buf
     }
 
-    fn push_log_uni(&mut self, wid: u32) {
-        self.pending_log.push(LOG_UNI);
-        self.pending_log.extend_from_slice(&wid.to_le_bytes());
-    }
-
-    fn push_log_bi(&mut self, a: u32, b: u32) {
-        self.pending_log.push(LOG_BI);
-        self.pending_log.extend_from_slice(&a.to_le_bytes());
-        self.pending_log.extend_from_slice(&b.to_le_bytes());
-    }
-
-    fn push_log_gate(&mut self) {
-        self.pending_log.push(LOG_GATE);
-        for w in self.gate_w.iter() {
-            self.pending_log.extend_from_slice(&w.to_le_bytes());
-        }
-    }
-
     pub fn learn(&mut self, words: &[(u32, String, Vec<u16>)]) {
         for i in 0..words.len() {
             let wid = words[i].0;
             self.user_uni_total += 1;
             self.user_uni[wid as usize] += 1;
-            self.push_log_uni(wid);
             if i + 1 < words.len() {
                 let wid2 = words[i + 1].0;
                 *self.user_bi.entry((wid, wid2)).or_insert(0) += 1;
                 *self.user_bi_total.entry(wid).or_insert(0) += 1;
-                self.push_log_bi(wid, wid2);
             }
         }
         self.recompute_ln_eff();
@@ -923,7 +965,6 @@ impl Engine {
                         self.gate_w[i] =
                             (self.gate_w[i] + GATE_LR * grad * d).clamp(-GATE_CLIP, GATE_CLIP);
                     }
-                    self.push_log_gate();
                     let after = self.gate_w;
                     return Some((before, after, chosen_item.word_id, top_item.word_id));
                 }

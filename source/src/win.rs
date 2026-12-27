@@ -37,11 +37,12 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetDlgItem, GetForegroundWindow, GetMessageW,
-    GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, MoveWindow,
-    SetDlgItemTextW, SetForegroundWindow,
+    DispatchMessageW, GetClassNameW, GetCursorPos, GetDlgItem, GetForegroundWindow, GetMessageW,
+    GetParent, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+    MoveWindow, SendMessageW, SetDlgItemTextW, SetForegroundWindow,
     SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
-    ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GUITHREADINFO, HHOOK, HMENU, HWND_TOPMOST,
+    ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GUITHREADINFO, GWL_STYLE, HHOOK, HMENU,
+    HWND_TOPMOST,
     IDC_ARROW, IDI_APPLICATION, LLKHF_INJECTED, MSG, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WM_APP, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY,
     WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
@@ -95,9 +96,74 @@ fn debug_on() -> bool {
     DEBUG.load(Ordering::Relaxed)
 }
 
+/// True when `hwnd` looks like a password field: a native EDIT/RichEdit control
+/// with ES_PASSWORD or a password mask character, or a class named *password*.
+/// Best effort — browser/UWP password inputs expose no ES_PASSWORD and would
+/// additionally need UI Automation.
+unsafe fn window_is_password(hwnd: HWND) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & ES_PASSWORD as u32 != 0 {
+        return true;
+    }
+    // EM_GETPASSWORDCHAR (0x00D2): non-zero when the control masks input
+    const EM_GETPASSWORDCHAR: u32 = 0x00D2;
+    if SendMessageW(hwnd, EM_GETPASSWORDCHAR, 0, 0) != 0 {
+        return true;
+    }
+    let mut buf = [0u16; 64];
+    let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if n > 0 {
+        let cls = String::from_utf16_lossy(&buf[..n as usize]).to_lowercase();
+        if cls.contains("password") {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when the focus is a password field, in which case the debug log must
+/// record nothing at all (no event, no timing, no candidate).
+unsafe fn in_password_field() -> bool {
+    let fg = GetForegroundWindow();
+    if fg == 0 {
+        return false;
+    }
+    let mut gti: GUITHREADINFO = std::mem::zeroed();
+    gti.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    let mut pid: u32 = 0;
+    let tid = GetWindowThreadProcessId(fg, &mut pid);
+    let mut h: HWND = 0;
+    if tid != 0 && wm::GetGUIThreadInfo(tid, &mut gti) != 0 {
+        h = gti.hwndFocus;
+        if h == 0 {
+            h = gti.hwndCaret;
+        }
+    }
+    let mut cur = h;
+    let mut depth = 0;
+    while cur != 0 && depth < 6 {
+        if window_is_password(cur) {
+            return true;
+        }
+        cur = GetParent(cur);
+        depth += 1;
+    }
+    false
+}
+
 /// Append one line to the debug pane + debug.log. No-op when debug is off.
+///
+/// Privacy rules for everything passed here:
+///   * log only event type / timing / candidate index (and numeric scores),
+///   * never log the typed letters, key values, committed text or candidate text,
+///   * log nothing at all while the focus is a password field.
 fn debug_log(line: String) {
     if !debug_on() {
+        return;
+    }
+    if unsafe { in_password_field() } {
         return;
     }
     let stamped = format!("[{:?}] {}\r\n", std::time::SystemTime::now(), line);
@@ -935,20 +1001,34 @@ enum KeyAction {
     Pass,
 }
 
+/// Coarse key category: the debug log records *what kind of* key event happened
+/// but never the key value itself.
+fn key_kind(vk: u32) -> &'static str {
+    match vk {
+        0x41..=0x5A => "letter",
+        0x30..=0x39 => "digit",
+        0x20 => "space",
+        0x0D => "enter",
+        0x1B => "esc",
+        0x08 => "backspace",
+        0xBB | 0xBD => "paging",
+        _ => "symbol",
+    }
+}
+
 fn handle_key(vk: u32, is_down: bool, is_up: bool) -> KeyAction {
     let t0 = std::time::Instant::now();
     let (action, buf_len, enabled) = handle_key_inner(vk, is_down, is_up);
     if debug_on() && is_down {
         let mode = if enabled { "CN" } else { "EN" };
         debug_log(format!(
-            "key vk=0x{:02X} {} -> {:?} | {} buf={}",
-            vk,
-            if is_up { "up" } else { "down" },
+            "key {} -> {:?} | {} buf={} ({:.1} us)",
+            key_kind(vk),
             action,
             mode,
-            buf_len
+            buf_len,
+            t0.elapsed().as_secs_f64() * 1e6
         ));
-        let _ = t0;
     }
     action
 }
@@ -1000,7 +1080,7 @@ fn handle_key_inner(vk: u32, is_down: bool, is_up: bool) -> (KeyAction, usize, b
         if is_down && !ctrl {
             if let Some(chars) = punct_char(vk, shift, &mut st.quote_open) {
                 send_chars(&chars);
-                debug_log(format!("punct direct: {}", String::from_utf16_lossy(&chars)));
+                debug_log("punct direct".into());
                 return (KeyAction::Swallow, 0, true);
             }
         }
@@ -1022,7 +1102,7 @@ fn handle_key_inner(vk: u32, is_down: bool, is_up: bool) -> (KeyAction, usize, b
             // enter: commit raw letters as-is
             if is_down {
                 let raw: Vec<u16> = st.buffer.iter().map(|&b| b as u16).collect();
-                debug_log(format!("commit raw english: {}", String::from_utf16_lossy(&raw)));
+                debug_log(format!("commit raw english (len {})", raw.len()));
                 send_chars(&raw);
                 clear(st);
                 unsafe { wm::PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0) };
@@ -1083,7 +1163,7 @@ fn handle_key_inner(vk: u32, is_down: bool, is_up: bool) -> (KeyAction, usize, b
                 if let Some(chars) = punct_char(vk, shift, &mut st.quote_open) {
                     commit_at(&mut app.engine, st, 0);
                     send_chars(&chars);
-                    debug_log(format!("punct after commit: {}", String::from_utf16_lossy(&chars)));
+                    debug_log("punct after commit".into());
                     unsafe { wm::PostMessageW(app.hwnd, WM_APP_UPDATE, 0, 0) };
                     return (KeyAction::Swallow, 0, true);
                 }
@@ -1105,12 +1185,20 @@ fn refresh_candidates(engine: &Engine, st: &mut State) {
         let t0 = std::time::Instant::now();
         st.items = engine.suggest(&letters, MAX_ITEMS);
         let us = t0.elapsed().as_micros();
+        // candidate index + numeric score only; the candidate text and the
+        // typed letters never reach the log
+        let top: Vec<String> = st
+            .items
+            .iter()
+            .take(9)
+            .enumerate()
+            .map(|(i, it)| format!("#{}:{:.2}", i + 1, it.score))
+            .collect();
         debug_log(format!(
-            "query '{}' -> {} items in {} us\n{}",
-            letters,
+            "query -> {} items in {} us | top {}",
             st.items.len(),
             us,
-            engine.explain(&letters, 9)
+            top.join(" ")
         ));
     } else {
         st.items = engine.suggest(&letters, MAX_ITEMS);
@@ -1132,21 +1220,18 @@ fn commit_at(engine: &mut Engine, st: &mut State, idx_in_page: usize) {
     // feed the MoE-style gate: shown list + user's choice = preference sample
     let shown = st.items.clone();
     if debug_on() {
-        let before = engine.gate_weights();
         match engine.learn_selection(&shown, idx) {
-            Some((b, a, cw, tw)) => debug_log(format!(
-                "learn: chose wid {} over wid {}; weights {} -> {}",
-                cw,
-                tw,
+            Some((b, a, _cw, _tw)) => debug_log(format!(
+                "learn: chose candidate #{}; weights {} -> {}",
+                idx + 1,
                 fmt_weights(b),
                 fmt_weights(a)
             )),
             None => debug_log(format!(
-                "learn: chose model #1 (wid {}), gate unchanged",
-                item.word_id
+                "learn: chose candidate #{} (model #1), gate unchanged",
+                idx + 1
             )),
         }
-        let _ = before;
     } else {
         engine.learn_selection(&shown, idx);
     }

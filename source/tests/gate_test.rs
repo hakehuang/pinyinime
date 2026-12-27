@@ -161,4 +161,75 @@ fn explain_produces_diagnostics() {
     assert!(text.contains("今天") || text.contains("candidates"), "missing candidates:\n{text}");
     assert!(text.contains("time:"), "missing timing:\n{text}");
 }
+
+#[test]
+fn user_db_is_dpapi_encrypted() {
+    let dir = std::env::temp_dir().join("ime_dpapi_test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("user.db");
+    let _ = std::fs::remove_file(&db);
+
+    let mut eng = engine();
+    let items = eng.suggest("ni", 9);
+    if items.len() >= 2 {
+        for _ in 0..5 {
+            eng.learn_selection(&items, 1);
+        }
+    }
+    let w = eng.gate_weights();
+    assert!(eng.save_user_model(&db), "save should succeed");
+
+    let bytes = std::fs::read(&db).unwrap();
+    assert_eq!(&bytes[..4], b"PUDE", "saved user.db must be DPAPI-wrapped");
+    assert!(
+        bytes.windows(4).all(|b| b != b"PUDB"),
+        "the plaintext PUDB header must not appear in the encrypted file"
+    );
+
+    let mut eng2 = engine();
+    eng2.load_user_model(&db);
+    assert_eq!(
+        eng2.gate_weights(),
+        w,
+        "DPAPI round-trip must restore the user model"
+    );
+}
+
+#[test]
+fn legacy_plaintext_user_db_still_loads() {
+    // hand-built plaintext PUDB v2 file: gate = [0.1, 0.25, 0.5, 0.75], empty uni/bi
+    let dir = std::env::temp_dir().join("ime_legacy_db_test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("user.db");
+    let _ = std::fs::remove_file(&db);
+
+    let mut snap = Vec::new();
+    snap.extend_from_slice(&4u32.to_le_bytes()); // N_GATE
+    for w in [0.1f64, 0.25, 0.5, 0.75] {
+        snap.extend_from_slice(&w.to_le_bytes());
+    }
+    snap.extend_from_slice(&0u32.to_le_bytes()); // n_uni
+    snap.extend_from_slice(&0u32.to_le_bytes()); // n_bi
+
+    let mut file = Vec::new();
+    file.extend_from_slice(b"PUDB");
+    file.extend_from_slice(&2u16.to_le_bytes());
+    file.extend_from_slice(&0u16.to_le_bytes());
+    file.extend_from_slice(&(snap.len() as u32).to_le_bytes());
+    file.extend_from_slice(&snap);
+    std::fs::write(&db, &file).unwrap();
+
+    let mut eng = engine();
+    eng.load_user_model(&db);
+    let w = eng.gate_weights();
+    assert!(
+        (w[0] - 0.1).abs() < 1e-9 && (w[3] - 0.75).abs() < 1e-9,
+        "legacy plaintext user.db should still load, got {w:?}"
+    );
+
+    // the next save upgrades the file to the DPAPI-wrapped form
+    assert!(eng.save_user_model(&db));
+    let bytes = std::fs::read(&db).unwrap();
+    assert_eq!(&bytes[..4], b"PUDE", "re-save must encrypt the file");
+}
 // 注：部分内容可能由AI生成
