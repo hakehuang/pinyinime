@@ -64,6 +64,8 @@ PinyinIME 的设计目标与主流产品相反：
 - `dictbuild/`：Windows 版词库构建工具（Python + pypinyin）；
 - `signing/`：Authenticode 自签名与通用签名指南。
 
+![PinyinIME 架构图](architecture.png)
+
 ### 2.1 前端与系统的耦合方式（关键取舍）
 
 PinyinIME 不是传统意义上的 TSF（Text Services Framework）输入法，而是：
