@@ -522,6 +522,7 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
     match msg {
         WM_PAINT => {
             let mut ps: windows_sys::Win32::Graphics::Gdi::PAINTSTRUCT = std::mem::zeroed();
@@ -662,7 +663,7 @@ unsafe extern "system" fn wnd_proc(
                 // bring another IME back and double-handle our keystrokes.
                 let enabled = APP
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
                     .map(|a| a.state.enabled)
                     .unwrap_or(false);
@@ -686,6 +687,11 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+    }));
+    match result {
+        Ok(v) => v,
+        Err(_) => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
@@ -805,6 +811,7 @@ unsafe extern "system" fn debug_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
     match msg {
         WM_SIZE => {
             let w = (lparam & 0xFFFF) as i32;
@@ -814,6 +821,11 @@ unsafe extern "system" fn debug_wnd_proc(
         }
         WM_DESTROY => 0,
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+    }));
+    match result {
+        Ok(v) => v,
+        Err(_) => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 

@@ -2411,5 +2411,70 @@ mod tests {
         let e = Engine::from_dict(m);
         assert_eq!(best_text(&e, "woaini").as_deref(), Some("我爱你"));
     }
+
+    // ---- merge_trie（热合并的直接 CSR 断言）----
+
+    #[test]
+    fn merge_trie_disjoint_words_csr() {
+        let base = build_dict(&[("我", &["wo"], 100)]);
+        let ext = build_dict(&[("你", &["ni"], 50)]);
+        let base_pool = "我".encode_utf16().count() as u32 * 2;
+        let (cf, cc, pf, pc, csyl, cnode, posts) =
+            merge_trie(&base, &ext, &[1], base_pool, 1);
+        assert_eq!(cf, vec![0, 2, 2]);
+        assert_eq!(cc, vec![2, 0, 0]);
+        assert_eq!(csyl, vec![0, 1]);
+        assert_eq!(cnode, vec![1, 2]);
+        assert_eq!(pf, vec![0, 0, 1]);
+        assert_eq!(pc, vec![0, 1, 1]);
+        assert_eq!(posts.len(), 2);
+        assert_eq!((posts[0].word_id, posts[0].word_off, posts[0].freq), (0, 0, 100));
+        assert_eq!((posts[1].word_id, posts[1].word_off, posts[1].freq), (1, 2, 50));
+    }
+
+    #[test]
+    fn merge_trie_shared_syllable_dedup() {
+        let base = build_dict(&[("我", &["wo"], 100)]);
+        let ext = build_dict(&[("喔", &["wo"], 50)]);
+        let (cf, cc, _pf, pc, csyl, _cn, posts) =
+            merge_trie(&base, &ext, &[0], 2, 1);
+        assert_eq!(cf[0], 0);
+        assert_eq!(cc[0], 1); // a single child edge "wo"
+        assert_eq!(csyl, vec![0]);
+        assert_eq!(pc[1], 2); // both words share the same node
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0].word_id, 0); // 我 (freq 100) first
+        assert_eq!(posts[1].word_id, 1); // 喔 (freq 50) second, remapped id
+        assert_eq!(posts[1].word_off, 2);
+    }
+
+    #[test]
+    fn merge_trie_sorts_postings_freq_desc() {
+        let base = build_dict(&[("我", &["wo"], 10)]);
+        let ext = build_dict(&[("喔", &["wo"], 90)]);
+        let (_cf, _cc, _pf, _pc, _csyl, _cn, posts) =
+            merge_trie(&base, &ext, &[0], 2, 1);
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0].word_id, 1); // 喔 (90) first
+        assert_eq!(posts[1].word_id, 0); // 我 (10) second
+        assert!(posts[0].freq >= posts[1].freq);
+    }
+
+    #[test]
+    fn merge_trie_nested_paths_coexist() {
+        // base: 西安 = xi + an ; ext: 先 = xian
+        let base = build_dict(&[("西安", &["xi", "an"], 100)]);
+        let ext = build_dict(&[("先", &["xian"], 50)]);
+        let base_pool = "西安".encode_utf16().count() as u32 * 2;
+        let (cf, cc, _pf, _pc, csyl, _cn, posts) =
+            merge_trie(&base, &ext, &[2], base_pool, 1);
+        assert_eq!(cc[0], 2); // root: xi + xian
+        assert!(csyl.contains(&0) && csyl.contains(&1) && csyl.contains(&2)); // xi/an/xian
+        assert_eq!(posts.len(), 2); // 西安 + 先
+        let xian = posts.iter().find(|p| p.word_id == 1).unwrap();
+        assert_eq!(xian.word_off as usize, "西安".encode_utf16().count() * 2);
+        assert_eq!(cc[1], 1); // xi node has exactly one child (an)
+        let _ = cf;
+    }
 }
 // 注：部分内容可能由AI生成
