@@ -96,6 +96,7 @@ static DRAG_MANUAL: AtomicBool = AtomicBool::new(false);
 static DRAG_START: Mutex<(i32, i32, i32, i32)> = Mutex::new((0, 0, 0, 0));
 
 const MENU_DEBUG: isize = 1003;
+const MENU_ABOUT: isize = 1004;
 const WM_APP_LOG: u32 = WM_APP + 3;
 const HOTKEY_DEBUG: i32 = 1;
 const DBG_CAP_CHARS: usize = 120_000;
@@ -562,6 +563,22 @@ unsafe fn MessageBoxSimple(text: &str) {
     wm::MessageBoxW(0, t.as_ptr(), cap.as_mut_ptr(), 0);
 }
 
+/// Show the version + copyright box (tray menu → 关于).
+unsafe fn show_about() {
+    let text = format!(
+        "PinyinIME —— 本地离线拼音输入法\n\
+         版本: v{}\n\
+         \n\
+         Copyright (c) 2026 Hake Huang <hakehuang@gmail.com>\n\
+         author : Hake Huang <hakehuang@gmail.com> zephyrrtos.cn working group. all rights reserved.\n\
+         许可: Apache License 2.0\n\
+         \n\
+         完全离线：零网络请求、零外部依赖。",
+        env!("CARGO_PKG_VERSION"),
+    );
+    MessageBoxSimple(&text);
+}
+
 fn exe_path() -> PathBuf {
     unsafe {
         let mut buf = [0u16; 1024];
@@ -746,6 +763,8 @@ unsafe extern "system" fn wnd_proc(
             } else if id == MENU_EXIT {
                 debug_log("exit requested".into());
                 DestroyWindow(hwnd);
+            } else if id == MENU_ABOUT {
+                show_about();
             } else if id >= MENU_LANG_BASE && id < MENU_LANG_BASE + 100 {
                 let idx = (id - MENU_LANG_BASE) as usize;
                 let langs = APP
@@ -872,6 +891,8 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let sub_label: Vec<u16> = "切换语言\0".encode_utf16().collect();
     AppendMenuW(menu, MF_POPUP | MF_STRING, sub as usize, sub_label.as_ptr());
 
+    let t3: Vec<u16> = "关于 PinyinIME…\0".encode_utf16().collect();
+    AppendMenuW(menu, 0, MENU_ABOUT as usize, t3.as_ptr());
     AppendMenuW(menu, 0, MENU_EXIT as usize, t2.as_ptr());
     let mut pt: POINT = std::mem::zeroed();
     GetCursorPos(&mut pt);
