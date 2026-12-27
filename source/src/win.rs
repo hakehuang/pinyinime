@@ -28,7 +28,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
 };
 use windows_sys::Win32::UI::Input::Ime::{
-    ImmGetContext, ImmGetOpenStatus, ImmReleaseContext, ImmSetOpenStatus,
+    ImmGetContext, ImmGetOpenStatus, ImmReleaseContext, ImmSetConversionStatus, ImmSetOpenStatus,
 };
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
@@ -203,9 +203,14 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     v
 }
 
-/// While PinyinIME is in Chinese mode, force the foreground thread's system
-/// IME (e.g. Microsoft Pinyin) into English/closed state so the two don't
-/// fight over the same keystrokes. No-op when the IME is already closed.
+/// Force the foreground thread's system IME (e.g. Microsoft Pinyin) into
+/// English/alphanumeric state so it doesn't fight PinyinIME over keystrokes.
+///
+/// Two knobs are set: the IME open/close flag (closed = English) and the
+/// conversion mode (0 = IME_CMODE_ALPHANUMERIC). Some IMEs only respect one of
+/// the two, so both are forced. Called on toggle-to-Chinese, on every keystroke
+/// while Chinese mode is active, and on a 1s timer to re-assert if another
+/// input method or the user re-opens a Chinese IME.
 unsafe fn ensure_ime_english() {
     let fg = GetForegroundWindow();
     if fg == 0 {
@@ -216,8 +221,9 @@ unsafe fn ensure_ime_english() {
         return;
     }
     if ImmGetOpenStatus(himc) != 0 {
-        ImmSetOpenStatus(himc, 0); // close IME -> English (alphanumeric)
+        ImmSetOpenStatus(himc, 0); // close IME -> English
     }
+    ImmSetConversionStatus(himc, 0, 0); // alphanumeric conversion mode
     ImmReleaseContext(fg, himc);
 }
 
@@ -233,6 +239,7 @@ const MENU_TOGGLE: isize = 1001;
 const MENU_EXIT: isize = 1002;
 const TIMER_SAVE: usize = 7;
 const TIMER_TOP: usize = 8;
+const TIMER_IME: usize = 9;
 
 const PAGE_SIZE: usize = 9;
 const MAX_ITEMS: usize = 45;
@@ -372,6 +379,7 @@ pub fn run() {
 
         SetTimer(hwnd, TIMER_SAVE, 30_000, None);
         SetTimer(hwnd, TIMER_TOP, 200, None);
+        SetTimer(hwnd, TIMER_IME, 1_000, None);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
@@ -628,6 +636,19 @@ unsafe extern "system" fn wnd_proc(
                         0,
                         (SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) as u32,
                     );
+                }
+            } else if wparam == TIMER_IME {
+                // Re-assert the foreground IME is English while Chinese mode is
+                // on, so switching the system input method mid-session can't
+                // bring another IME back and double-handle our keystrokes.
+                let enabled = APP
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|a| a.state.enabled)
+                    .unwrap_or(false);
+                if enabled {
+                    unsafe { ensure_ime_english(); }
                 }
             }
             0
