@@ -1,3 +1,8 @@
+# Copyright (c) 2026 Hake Huang <hakehuang@gmail.com>
+# author : Hake Huang <hakehuang@gmail.com> zephyrtos.cn working group. all rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Licensed under the Apache License, Version 2.0. See the LICENSE file.
+#
 # 自定义词表：每行一个「词 频率」（空格分隔，频率越高越靠前）。
 # 只想生成"扩展词库"（放在 PinyinIME/data/pinyin.bin）时，把你要加的词写在这里，
 # 然后运行：  python build_dict.py data/custom_words.txt data/pinyin.ext.bin

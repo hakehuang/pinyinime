@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Hake Huang <hakehuang@gmail.com>
+# author : Hake Huang <hakehuang@gmail.com> zephyrtos.cn working group. all rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Licensed under the Apache License, Version 2.0. See the LICENSE file.
 """Build a small extension word list: words from the extra lists that are NOT
 already in the base jieba dict. Output: data/ext_words.txt"""
 import sys

@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Hake Huang <hakehuang@gmail.com>
+// author : Hake Huang <hakehuang@gmail.com> zephyrtos.cn working group. all rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0. See the LICENSE file.
+
 // win.rs — Windows frontend: low-level keyboard hook, candidate window,
 // unicode commit via SendInput, tray icon. All offline, zero network.
 //

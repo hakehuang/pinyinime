@@ -1,3 +1,8 @@
+# Copyright (c) 2026 Hake Huang <hakehuang@gmail.com>
+# author : Hake Huang <hakehuang@gmail.com> zephyrtos.cn working group. all rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Licensed under the Apache License, Version 2.0. See the LICENSE file.
+
 # ===== Rust 构建产物 =====
 target/
 
@@ -22,11 +27,10 @@ source/dictbuild/data/ext_words.txt
 source/dictbuild/data/*.bin
 source/vendor/
 
-# 1998 人民日报语料（corpus_*.txt）是带 bigram 全量重建的源数据，默认纳入版本库。
-# 若不想提交它们，取消下面两行的注释即可：
-# source/dictbuild/data/corpus_simple-199801.txt
-# source/dictbuild/data/corpus_199801_clear_utf8.txt
-
+# ===== 语料（体积大，可另行获取，不纳入版本库）=====
+# 1998 人民日报标注语料用于 bigram 训练，来源与格式见
+# source/dictbuild/data/语料说明.txt
+source/dictbuild/data/corpus_*.txt
 # ===== Python / 系统杂项 =====
 __pycache__/
 *.pyc

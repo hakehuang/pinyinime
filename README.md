@@ -48,9 +48,9 @@
         → 候选窗 → SendInput 上屏
 ```
 
-- 词典：34.8 万词（jieba 词频语料）+ 拼音（pypinyin）+ 模糊音变体，构建期压成 29MB 紧凑二进制（音节前缀树 CSR 扁平化，含子树最大词频用于查询剪枝）
-- bigram：从 1998 年人民日报分词语料（约 224 万词）统计
-- 打分：`P(w2|w1) = (c12 + α·P_eff(w2)) / (c1 + α)`，用户数据以伪计数并入 `P_eff`
+- 词典：34.8 万词（jieba 词频语料）+ 拼音（pypinyin）+ 模糊音变体，构建期压成约 34MB 紧凑二进制（音节前缀树 CSR 扁平化，含子树最大词频用于查询剪枝）
+- bigram：从 1998 年人民日报分词语料（约 224 万词）统计（语料体积大，不随仓库分发，说明见 `source/dictbuild/data/语料说明.txt`）
+- 打分：`P(w2|w1) = λ·c12/c1 + (1−λ)·P_eff(w2)`（λ 插值），用户数据以自适应伪计数并入 `P_eff`
 - 预留升级接口：候选带分数输出，将来可插入小模型重排器（rerank top-K，不影响击键延迟）
 
 ## 调试模式
@@ -78,3 +78,12 @@
 （Windows 版 `build_dict.py`，见其 README）。重新构建词库：`python build_dict.py`（需 pypinyin，已打包在 `dictbuild/python_deps/`）。
 
 > 注：部分内容可能由AI生成
+
+## 许可
+
+本项目采用 **Apache License 2.0**，完整条款见仓库根目录 [LICENSE](LICENSE)。
+
+Copyright (c) 2026 Hake Huang <hakehuang@gmail.com>
+author : Hake Huang <hakehuang@gmail.com> zephyrtos.cn working group. all rights reserved.
+
+第三方数据（jieba 词表、THUOCL、wordfreq、OpenSubtitles 词频、人民日报标注语料、pypinyin）的版权与许可归各自发布方所有，不在本项目许可范围内。

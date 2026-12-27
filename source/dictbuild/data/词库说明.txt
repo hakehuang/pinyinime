@@ -20,3 +20,9 @@
    → 与现有词频取 max（或加权融合）→ 不在词库中的新词由 pypinyin 自动生成拼音
    注意：这三份都只有词频没有句子，无法直接贡献 bigram；bigram 语料仍需分词文本
 注：部分内容可能由AI生成
+
+本说明文件及本项目自身代码采用 Apache License 2.0（见仓库根目录 LICENSE）。
+上列三份第三方词库各自的版权与许可归原发布方所有，不在本项目许可范围内。
+Copyright (c) 2026 Hake Huang <hakehuang@gmail.com>
+author : Hake Huang <hakehuang@gmail.com> zephyrtos.cn working group. all rights reserved.
+SPDX-License-Identifier: Apache-2.0

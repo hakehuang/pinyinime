@@ -29,6 +29,11 @@ dictbuild/
 词表文件格式很宽松：每行 `词 频率`（空格或 Tab 分隔均可，频率支持整数/小数，`#` 开头是注释）。
 只保留纯汉字（含 `〇`）、长度 1~8 的词。同名重复词取最高频率。
 
+> 语料（`corpus_*.txt`，1998 人民日报标注语料，约 16 MB）体积大且属第三方数据，
+> **不纳入版本库**（`.gitignore` 已忽略）。来源、格式与用途详见
+> `data/语料说明.txt`；需要整句联想时自行把 `corpus_*.txt` 放回本目录即可。
+> 缺少语料时词库仍可构建，只是没有 bigram 数据、整句解码质量下降。
+
 ## 一次性准备
 
 ```powershell
@@ -82,3 +87,9 @@ python build_dict.py data/custom_words.txt data/pinyin.ext.bin
 cargo build --release --bin dict_check --manifest-path ..\Cargo.toml
 ..\target\release\dict_check.exe <base.bin> [ext.bin] [查询词...]
 ```
+
+## 许可
+
+本项目采用 **Apache License 2.0**（见仓库根目录 `LICENSE`）。
+Copyright (c) 2026 Hake Huang <hakehuang@gmail.com>
+author : Hake Huang <hakehuang@gmail.com> zephyrtos.cn working group. all rights reserved.

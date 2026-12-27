@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Hake Huang <hakehuang@gmail.com>
+// author : Hake Huang <hakehuang@gmail.com> zephyrtos.cn working group. all rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0. See the LICENSE file.
+
 // main.rs — entry point.
 // Windows: low-level keyboard hook IME with candidate window (win.rs).
 // Other OS: small CLI demo of the engine (for testing).

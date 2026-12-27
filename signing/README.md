@@ -48,3 +48,9 @@ signtool verify /pa "C:\Apps\dsh\PinyinIME\PinyinIME.exe"
 
 - 信任证书前：会提示「证书链终止于不受信任的根证书」（签名本身有效）；
 - 信任证书后：显示 `Successfully verified`。
+
+## 许可
+
+本项目采用 **Apache License 2.0**（见仓库根目录 `LICENSE`）。
+Copyright (c) 2026 Hake Huang <hakehuang@gmail.com>
+author : Hake Huang <hakehuang@gmail.com> zephyrtos.cn working group. all rights reserved.
