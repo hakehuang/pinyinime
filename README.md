@@ -54,6 +54,7 @@
 - bigram：从 1998 年人民日报分词语料（约 224 万词）统计（语料体积大，不随仓库分发，说明见 `source/dictbuild/data/语料说明.txt`）
 - 打分：`P(w2|w1) = λ·c12/c1 + (1−λ)·P_eff(w2)`（λ 插值），用户数据以自适应伪计数并入 `P_eff`
 - 预留升级接口：候选带分数输出，将来可插入小模型重排器（rerank top-K，不影响击键延迟）
+- 语言包抽象（`LanguagePack` trait，`source/src/engine.rs`）：把「音节表 / 切分规则 / 模糊表」三个接口从引擎剥离，中文拼音是默认实现；`source/tests/language_pack_test.rs` 用**粤语 Jyutping** 作为第二个实现做集成测试（`nei5 hou2` → 你好、`hoeng1 gong2` → 香港），证明**算法层完全自持**——换语言只需换一个 trait 实现，词格与 Viterbi 解码一行不改
 
 ## 调试模式
 

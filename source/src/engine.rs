@@ -20,6 +20,7 @@
 //   * Fuzzy pinyin (zh/z, ch/c, sh/s, n/l, f/h, an/ang, ...) is expanded at
 //     build time into extra trie postings flagged FUZZY and penalized at query.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -411,8 +412,131 @@ const PRUNE_WORD_MODE: f32 = 1.61; // ln(5): skip subtree if max eff-freq < 5
 const PRUNE_SENTENCE: f32 = 3.91; // ln(50): stricter pruning for sentence lattice
 const PARTIAL_SENT_PEN: f64 = 3.0; // nats: predictive last-word completion
 
+/// A language's syllable table, segmentation rules and fuzzy table.
+///
+/// The engine itself is language-agnostic: the dictionary, word lattice, Viterbi
+/// decoding, edit-distance correction and user model are all keyed by abstract
+/// syllable strings. Everything that is specific to one romanization lives here:
+///
+///   1. 音节表 (`is_input_byte`) — which raw bytes belong to the input alphabet;
+///   2. 切分规则 (`segment`)      — how a raw keystroke stream is split into
+///                                  syllable letters + hard boundaries;
+///   3. 模糊表 (`fuzzy_variants`) — which syllables are "fuzzy" variants of
+///                                  each other.
+///
+/// Mandarin pinyin is the shipped default (`PinyinPack`). A second language only
+/// needs its own impl to reuse the whole stack — see `tests/language_pack_test.rs`
+/// for Cantonese Jyutping as an integration test.
+pub trait LanguagePack: Send + Sync {
+    fn name(&self) -> &'static str;
+
+    /// 音节表（输入字母表）。
+    fn is_input_byte(&self, b: u8) -> bool;
+
+    /// 切分规则：`(letters, bounds)`。`letters` 只含 `is_input_byte` 认可的
+    /// 音节字母；`bounds` 是必须成词的硬边界（拼音里的撇号）在字母串里的位置。
+    fn segment(&self, input: &str) -> (Vec<u8>, Vec<usize>);
+
+    /// 模糊表：一个音节的所有模糊写法（不含自身）。
+    fn fuzzy_variants(&self, syllable: &str) -> Vec<String>;
+}
+
+/// Mandarin pinyin — the default language pack.
+pub struct PinyinPack;
+
+fn split_syllable(s: &str) -> (&str, &str) {
+    for ini in [
+        "zh", "ch", "sh", "z", "c", "s", "n", "l", "r", "f", "h", "b", "p", "m", "d", "t", "g",
+        "k", "j", "q", "x", "y", "w",
+    ] {
+        if s.starts_with(ini) {
+            return (&s[..ini.len()], &s[ini.len()..]);
+        }
+    }
+    ("", s)
+}
+
+impl LanguagePack for PinyinPack {
+    fn name(&self) -> &'static str {
+        "mandarin-pinyin"
+    }
+
+    fn is_input_byte(&self, b: u8) -> bool {
+        matches!(b, b'a'..=b'z')
+    }
+
+    fn segment(&self, input: &str) -> (Vec<u8>, Vec<usize>) {
+        let mut out = Vec::new();
+        let mut bounds = Vec::new();
+        for b in input.bytes() {
+            match b {
+                b'a'..=b'z' => out.push(b),
+                b'\'' => {
+                    if !out.is_empty() {
+                        bounds.push(out.len());
+                    }
+                }
+                _ => {}
+            }
+        }
+        (out, bounds)
+    }
+
+    fn fuzzy_variants(&self, syllable: &str) -> Vec<String> {
+        // 与 source/dictbuild/build_dict.py 的 FZ_INIT / FZ_FINAL 一致（构建期把
+        // 这张表烘焙进词库；这里暴露同一张表的运行时版本）。
+        let (head, rest) = split_syllable(syllable);
+        let mut inits = vec![head.to_string()];
+        match head {
+            "zh" => inits.push("z".into()),
+            "ch" => inits.push("c".into()),
+            "sh" => inits.push("s".into()),
+            "z" => inits.push("zh".into()),
+            "c" => inits.push("ch".into()),
+            "s" => inits.push("sh".into()),
+            "n" => inits.push("l".into()),
+            "l" => {
+                inits.push("n".into());
+                inits.push("r".into());
+            }
+            "r" => inits.push("l".into()),
+            "f" => inits.push("h".into()),
+            "h" => inits.push("f".into()),
+            _ => {}
+        }
+        let mut finals = vec![rest.to_string()];
+        let final_pairs: [(&str, &[&str]); 6] = [
+            ("an", &["ang"]),
+            ("ang", &["an"]),
+            ("en", &["eng"]),
+            ("eng", &["en"]),
+            ("in", &["ing"]),
+            ("ing", &["in"]),
+        ];
+        for (fin, alts) in final_pairs {
+            if rest.ends_with(fin) {
+                let base = &rest[..rest.len() - fin.len()];
+                for a in alts {
+                    finals.push(format!("{base}{a}"));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for h in &inits {
+            for f in &finals {
+                let v = format!("{h}{f}");
+                if v != syllable {
+                    out.push(v);
+                }
+            }
+        }
+        out
+    }
+}
+
 pub struct Engine {
     dict: Dict,
+    pack: Box<dyn LanguagePack + Send + Sync>,
     uni_total: f64,
     ln_eff: Vec<f32>, // ln(freq + K*n_user) per word_id
     max_ln: Vec<f32>, // per trie node: max ln_eff in subtree (computed)
@@ -458,9 +582,18 @@ impl Engine {
     // ---------------- loading ----------------
 
     pub fn load(bin_path: &Path) -> Result<Self, String> {
+        Self::load_with_pack(bin_path, Box::new(PinyinPack))
+    }
+
+    /// Load a dictionary with an explicit language pack (e.g. a custom
+    /// romanization other than Mandarin pinyin).
+    pub fn load_with_pack(
+        bin_path: &Path,
+        pack: Box<dyn LanguagePack + Send + Sync>,
+    ) -> Result<Self, String> {
         let data = fs::read(bin_path).map_err(|e| format!("read {:?}: {e}", bin_path))?;
         let dict = parse_dict(&data)?;
-        Ok(Self::from_dict(dict))
+        Ok(Self::with_pack(dict, pack))
     }
 
     /// Load the base dictionary, then (if present) merge an extension
@@ -488,10 +621,15 @@ impl Engine {
     }
 
     fn from_dict(dict: Dict) -> Self {
+        Self::with_pack(dict, Box::new(PinyinPack))
+    }
+
+    fn with_pack(dict: Dict, pack: Box<dyn LanguagePack + Send + Sync>) -> Self {
         let uni_total: f64 = dict.word_freq.iter().map(|&f| f as f64).sum();
         let n = dict.word_freq.len();
         let mut eng = Engine {
             dict,
+            pack,
             uni_total,
             ln_eff: vec![0.0; n],
             max_ln: Vec::new(),
@@ -1101,25 +1239,6 @@ impl Engine {
         self.dict.syll[syl_id as usize].as_bytes()
     }
 
-    /// Parse raw input: keep a-z, drop everything else, and record apostrophe
-    /// positions as hard syllable boundaries (letter indices).
-    fn parse_input(letters: &str) -> (Vec<u8>, Vec<usize>) {
-        let mut out = Vec::new();
-        let mut bounds = Vec::new();
-        for b in letters.bytes() {
-            match b {
-                b'a'..=b'z' => out.push(b),
-                b'\'' => {
-                    if !out.is_empty() && out.len() < usize::MAX {
-                        bounds.push(out.len());
-                    }
-                }
-                _ => {}
-            }
-        }
-        (out, bounds)
-    }
-
     fn crosses_boundary(bounds: &[usize], start: usize, end: usize) -> bool {
         // strict interior boundary
         bounds.iter().any(|&b| b > start && b < end)
@@ -1128,7 +1247,7 @@ impl Engine {
     /// Word-mode candidates: words matching the keystroke prefix from position 0.
     /// Collects scored posting refs first, materializes strings only for top-k.
     pub fn word_candidates(&self, letters: &str, k: usize) -> Vec<Item> {
-        let (letters, bounds) = Self::parse_input(letters);
+        let (letters, bounds) = self.pack.segment(letters);
         if letters.is_empty() {
             return vec![];
         }
@@ -1378,7 +1497,7 @@ impl Engine {
     }
 
     pub fn decode_kbest(&self, letters: &str, kbest: usize) -> Vec<Sentence> {
-        let (letters, bounds) = Self::parse_input(letters);
+        let (letters, bounds) = self.pack.segment(letters);
         if letters.is_empty() {
             return vec![];
         }
@@ -2039,175 +2158,188 @@ fn merge_bigram(
     (bi_prev_id, bi_prev_total, bi_first, bi_pairs)
 }
 
+/// Build a minimal, valid Dict from (text, syllable-seq, freq) triples.
+/// Test / small-dictionary helper — not the hot path.
+fn build_dict(words: &[(&str, &[&str], u32)]) -> Dict {
+    // 1) syllable table (first-appearance order)
+    let mut syll: Vec<String> = Vec::new();
+    let mut syl_id: HashMap<String, u16> = HashMap::new();
+    let mut word_syl: Vec<Vec<u16>> = Vec::with_capacity(words.len());
+    for &(_, seq, _) in words {
+        let mut ids = Vec::with_capacity(seq.len());
+        for s in seq {
+            let id = match syl_id.get(*s) {
+                Some(&id) => id,
+                None => {
+                    let id = syll.len() as u16;
+                    syl_id.insert((*s).to_string(), id);
+                    syll.push((*s).to_string());
+                    id
+                }
+            };
+            ids.push(id);
+        }
+        word_syl.push(ids);
+    }
+
+    // 2) trie nodes, created parent-before-child
+    let mut children: Vec<HashMap<u16, usize>> = vec![HashMap::new()];
+    let mut node_posts: Vec<Vec<usize>> = vec![Vec::new()];
+    for (wid, ids) in word_syl.iter().enumerate() {
+        let mut cur = 0usize;
+        for &s in ids {
+            let nxt = match children[cur].get(&s) {
+                Some(&n) => n,
+                None => {
+                    let n = children.len();
+                    children.push(HashMap::new());
+                    node_posts.push(Vec::new());
+                    children[cur].insert(s, n);
+                    n
+                }
+            };
+            cur = nxt;
+        }
+        node_posts[cur].push(wid);
+    }
+
+    // 3) BFS to CSR
+    let n_nodes = children.len();
+    let mut child_first = vec![0u32; n_nodes];
+    let mut child_count = vec![0u16; n_nodes];
+    let mut post_first = vec![0u32; n_nodes];
+    let mut post_count = vec![0u16; n_nodes];
+    let mut child_syl: Vec<u16> = Vec::new();
+    let mut child_node: Vec<u32> = Vec::new();
+    let mut posts: Vec<Posting> = Vec::new();
+    let mut order = Vec::with_capacity(n_nodes);
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(0usize);
+    while let Some(node) = queue.pop_front() {
+        order.push(node);
+        let mut edges: Vec<(u16, usize)> =
+            children[node].iter().map(|(&s, &c)| (s, c)).collect();
+        edges.sort_unstable();
+        child_first[node] = child_syl.len() as u32;
+        child_count[node] = edges.len() as u16;
+        for (s, c) in edges {
+            child_syl.push(s);
+            child_node.push(c as u32);
+            queue.push_back(c);
+        }
+        let mut pids = node_posts[node].clone();
+        pids.sort_by_key(|&w| std::cmp::Reverse(words[w].2));
+        post_first[node] = posts.len() as u32;
+        post_count[node] = pids.len() as u16;
+        for w in pids {
+            posts.push(Posting {
+                word_off: 0,
+                word_len: words[w].0.encode_utf16().count() as u16,
+                freq: words[w].2,
+                word_id: w as u32,
+                flags: FLAG_EXACT,
+            });
+        }
+    }
+
+    // 4) word pool (utf-16le) + offsets
+    let mut pool: Vec<u8> = Vec::new();
+    let mut offs = vec![0u32; words.len()];
+    for (i, &(text, _, _)) in words.iter().enumerate() {
+        offs[i] = pool.len() as u32;
+        for u in text.encode_utf16() {
+            pool.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+    for p in posts.iter_mut() {
+        p.word_off = offs[p.word_id as usize];
+    }
+
+    // 5) max_freq (reverse BFS over `order`)
+    let mut max_freq = vec![0u32; n_nodes];
+    for &node in order.iter().rev() {
+        let mut m = 0u32;
+        let a = post_first[node] as usize;
+        let c = post_count[node] as usize;
+        for k in a..a + c {
+            m = m.max(posts[k].freq);
+        }
+        let ca = child_first[node] as usize;
+        let cn = child_count[node] as usize;
+        for k in ca..ca + cn {
+            m = m.max(max_freq[child_node[k] as usize]);
+        }
+        max_freq[node] = m;
+    }
+
+    Dict {
+        syll,
+        child_first,
+        child_count,
+        post_first,
+        post_count,
+        max_freq,
+        child_syl,
+        child_node,
+        posts,
+        pool,
+        word_freq: words.iter().map(|&(_, _, f)| f).collect(),
+        bi_prev_id: Vec::new(),
+        bi_prev_total: Vec::new(),
+        bi_first: Vec::new(),
+        bi_pairs: Vec::new(),
+    }
+}
+
+fn build_bigram(pairs: &[(u32, u32, u32)]) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<(u32, u32)>) {
+    let mut t: Vec<(u32, u32, u32)> = pairs.to_vec();
+    t.sort_unstable();
+    let mut bi_prev_id = Vec::new();
+    let mut bi_prev_total = Vec::new();
+    let mut bi_first = Vec::new();
+    let mut bi_pairs: Vec<(u32, u32)> = Vec::new();
+    for (prev, nxt, cnt) in t {
+        if bi_prev_id.last() != Some(&prev) {
+            bi_prev_id.push(prev);
+            bi_first.push(bi_pairs.len() as u32);
+            bi_prev_total.push(0);
+        }
+        *bi_prev_total.last_mut().unwrap() += cnt;
+        bi_pairs.push((nxt, cnt));
+    }
+    (bi_prev_id, bi_prev_total, bi_first, bi_pairs)
+}
+
+fn dict_with_bigram(words: &[(&str, &[&str], u32)], pairs: &[(u32, u32, u32)]) -> Dict {
+    let mut d = build_dict(words);
+    let (a, b, c, dd) = build_bigram(pairs);
+    d.bi_prev_id = a;
+    d.bi_prev_total = b;
+    d.bi_first = c;
+    d.bi_pairs = dd;
+    d
+}
+
+/// Build an `Engine` from an in-memory word spec + bigrams and an explicit
+/// language pack. Intended for integration tests and small embedded
+/// dictionaries; the hot path loads `dict/pinyin.bin` via `Engine::load`.
+#[doc(hidden)]
+pub fn engine_from_words(
+    words: &[(&str, &[&str], u32)],
+    bigrams: &[(u32, u32, u32)],
+    pack: Box<dyn LanguagePack + Send + Sync>,
+) -> Engine {
+    Engine::with_pack(dict_with_bigram(words, bigrams), pack)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
     }
 
-    /// Build a minimal, valid Dict from (text, syllable-seq, freq) triples.
-    fn build_dict(words: &[(&str, &[&str], u32)]) -> Dict {
-        // 1) syllable table (first-appearance order)
-        let mut syll: Vec<String> = Vec::new();
-        let mut syl_id: HashMap<String, u16> = HashMap::new();
-        let mut word_syl: Vec<Vec<u16>> = Vec::with_capacity(words.len());
-        for &(_, seq, _) in words {
-            let mut ids = Vec::with_capacity(seq.len());
-            for s in seq {
-                let id = match syl_id.get(*s) {
-                    Some(&id) => id,
-                    None => {
-                        let id = syll.len() as u16;
-                        syl_id.insert((*s).to_string(), id);
-                        syll.push((*s).to_string());
-                        id
-                    }
-                };
-                ids.push(id);
-            }
-            word_syl.push(ids);
-        }
-
-        // 2) trie nodes, created parent-before-child
-        let mut children: Vec<HashMap<u16, usize>> = vec![HashMap::new()];
-        let mut node_posts: Vec<Vec<usize>> = vec![Vec::new()];
-        for (wid, ids) in word_syl.iter().enumerate() {
-            let mut cur = 0usize;
-            for &s in ids {
-                let nxt = match children[cur].get(&s) {
-                    Some(&n) => n,
-                    None => {
-                        let n = children.len();
-                        children.push(HashMap::new());
-                        node_posts.push(Vec::new());
-                        children[cur].insert(s, n);
-                        n
-                    }
-                };
-                cur = nxt;
-            }
-            node_posts[cur].push(wid);
-        }
-
-        // 3) BFS to CSR
-        let n_nodes = children.len();
-        let mut child_first = vec![0u32; n_nodes];
-        let mut child_count = vec![0u16; n_nodes];
-        let mut post_first = vec![0u32; n_nodes];
-        let mut post_count = vec![0u16; n_nodes];
-        let mut child_syl: Vec<u16> = Vec::new();
-        let mut child_node: Vec<u32> = Vec::new();
-        let mut posts: Vec<Posting> = Vec::new();
-        let mut order = Vec::with_capacity(n_nodes);
-        let mut queue = std::collections::VecDeque::new();
-        queue.push_back(0usize);
-        while let Some(node) = queue.pop_front() {
-            order.push(node);
-            let mut edges: Vec<(u16, usize)> =
-                children[node].iter().map(|(&s, &c)| (s, c)).collect();
-            edges.sort_unstable();
-            child_first[node] = child_syl.len() as u32;
-            child_count[node] = edges.len() as u16;
-            for (s, c) in edges {
-                child_syl.push(s);
-                child_node.push(c as u32);
-                queue.push_back(c);
-            }
-            let mut pids = node_posts[node].clone();
-            pids.sort_by_key(|&w| std::cmp::Reverse(words[w].2));
-            post_first[node] = posts.len() as u32;
-            post_count[node] = pids.len() as u16;
-            for w in pids {
-                posts.push(Posting {
-                    word_off: 0,
-                    word_len: words[w].0.encode_utf16().count() as u16,
-                    freq: words[w].2,
-                    word_id: w as u32,
-                    flags: FLAG_EXACT,
-                });
-            }
-        }
-
-        // 4) word pool (utf-16le) + offsets
-        let mut pool: Vec<u8> = Vec::new();
-        let mut offs = vec![0u32; words.len()];
-        for (i, &(text, _, _)) in words.iter().enumerate() {
-            offs[i] = pool.len() as u32;
-            for u in text.encode_utf16() {
-                pool.extend_from_slice(&u.to_le_bytes());
-            }
-        }
-        for p in posts.iter_mut() {
-            p.word_off = offs[p.word_id as usize];
-        }
-
-        // 5) max_freq (reverse BFS over `order`)
-        let mut max_freq = vec![0u32; n_nodes];
-        for &node in order.iter().rev() {
-            let mut m = 0u32;
-            let a = post_first[node] as usize;
-            let c = post_count[node] as usize;
-            for k in a..a + c {
-                m = m.max(posts[k].freq);
-            }
-            let ca = child_first[node] as usize;
-            let cn = child_count[node] as usize;
-            for k in ca..ca + cn {
-                m = m.max(max_freq[child_node[k] as usize]);
-            }
-            max_freq[node] = m;
-        }
-
-        Dict {
-            syll,
-            child_first,
-            child_count,
-            post_first,
-            post_count,
-            max_freq,
-            child_syl,
-            child_node,
-            posts,
-            pool,
-            word_freq: words.iter().map(|&(_, _, f)| f).collect(),
-            bi_prev_id: Vec::new(),
-            bi_prev_total: Vec::new(),
-            bi_first: Vec::new(),
-            bi_pairs: Vec::new(),
-        }
-    }
-
-    fn build_bigram(pairs: &[(u32, u32, u32)]) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<(u32, u32)>) {
-        let mut t: Vec<(u32, u32, u32)> = pairs.to_vec();
-        t.sort_unstable();
-        let mut bi_prev_id = Vec::new();
-        let mut bi_prev_total = Vec::new();
-        let mut bi_first = Vec::new();
-        let mut bi_pairs: Vec<(u32, u32)> = Vec::new();
-        for (prev, nxt, cnt) in t {
-            if bi_prev_id.last() != Some(&prev) {
-                bi_prev_id.push(prev);
-                bi_first.push(bi_pairs.len() as u32);
-                bi_prev_total.push(0);
-            }
-            *bi_prev_total.last_mut().unwrap() += cnt;
-            bi_pairs.push((nxt, cnt));
-        }
-        (bi_prev_id, bi_prev_total, bi_first, bi_pairs)
-    }
-
-    fn dict_with_bigram(words: &[(&str, &[&str], u32)], pairs: &[(u32, u32, u32)]) -> Dict {
-        let mut d = build_dict(words);
-        let (a, b, c, dd) = build_bigram(pairs);
-        d.bi_prev_id = a;
-        d.bi_prev_total = b;
-        d.bi_first = c;
-        d.bi_pairs = dd;
-        d
-    }
 
     fn engine(words: &[(&str, &[&str], u32)], pairs: &[(u32, u32, u32)]) -> Engine {
         Engine::from_dict(dict_with_bigram(words, pairs))
