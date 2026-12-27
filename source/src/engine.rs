@@ -2038,4 +2038,378 @@ fn merge_bigram(
 
     (bi_prev_id, bi_prev_total, bi_first, bi_pairs)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    /// Build a minimal, valid Dict from (text, syllable-seq, freq) triples.
+    fn build_dict(words: &[(&str, &[&str], u32)]) -> Dict {
+        // 1) syllable table (first-appearance order)
+        let mut syll: Vec<String> = Vec::new();
+        let mut syl_id: HashMap<String, u16> = HashMap::new();
+        let mut word_syl: Vec<Vec<u16>> = Vec::with_capacity(words.len());
+        for &(_, seq, _) in words {
+            let mut ids = Vec::with_capacity(seq.len());
+            for s in seq {
+                let id = match syl_id.get(*s) {
+                    Some(&id) => id,
+                    None => {
+                        let id = syll.len() as u16;
+                        syl_id.insert((*s).to_string(), id);
+                        syll.push((*s).to_string());
+                        id
+                    }
+                };
+                ids.push(id);
+            }
+            word_syl.push(ids);
+        }
+
+        // 2) trie nodes, created parent-before-child
+        let mut children: Vec<HashMap<u16, usize>> = vec![HashMap::new()];
+        let mut node_posts: Vec<Vec<usize>> = vec![Vec::new()];
+        for (wid, ids) in word_syl.iter().enumerate() {
+            let mut cur = 0usize;
+            for &s in ids {
+                let nxt = match children[cur].get(&s) {
+                    Some(&n) => n,
+                    None => {
+                        let n = children.len();
+                        children.push(HashMap::new());
+                        node_posts.push(Vec::new());
+                        children[cur].insert(s, n);
+                        n
+                    }
+                };
+                cur = nxt;
+            }
+            node_posts[cur].push(wid);
+        }
+
+        // 3) BFS to CSR
+        let n_nodes = children.len();
+        let mut child_first = vec![0u32; n_nodes];
+        let mut child_count = vec![0u16; n_nodes];
+        let mut post_first = vec![0u32; n_nodes];
+        let mut post_count = vec![0u16; n_nodes];
+        let mut child_syl: Vec<u16> = Vec::new();
+        let mut child_node: Vec<u32> = Vec::new();
+        let mut posts: Vec<Posting> = Vec::new();
+        let mut order = Vec::with_capacity(n_nodes);
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(0usize);
+        while let Some(node) = queue.pop_front() {
+            order.push(node);
+            let mut edges: Vec<(u16, usize)> =
+                children[node].iter().map(|(&s, &c)| (s, c)).collect();
+            edges.sort_unstable();
+            child_first[node] = child_syl.len() as u32;
+            child_count[node] = edges.len() as u16;
+            for (s, c) in edges {
+                child_syl.push(s);
+                child_node.push(c as u32);
+                queue.push_back(c);
+            }
+            let mut pids = node_posts[node].clone();
+            pids.sort_by_key(|&w| std::cmp::Reverse(words[w].2));
+            post_first[node] = posts.len() as u32;
+            post_count[node] = pids.len() as u16;
+            for w in pids {
+                posts.push(Posting {
+                    word_off: 0,
+                    word_len: words[w].0.encode_utf16().count() as u16,
+                    freq: words[w].2,
+                    word_id: w as u32,
+                    flags: FLAG_EXACT,
+                });
+            }
+        }
+
+        // 4) word pool (utf-16le) + offsets
+        let mut pool: Vec<u8> = Vec::new();
+        let mut offs = vec![0u32; words.len()];
+        for (i, &(text, _, _)) in words.iter().enumerate() {
+            offs[i] = pool.len() as u32;
+            for u in text.encode_utf16() {
+                pool.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        for p in posts.iter_mut() {
+            p.word_off = offs[p.word_id as usize];
+        }
+
+        // 5) max_freq (reverse BFS over `order`)
+        let mut max_freq = vec![0u32; n_nodes];
+        for &node in order.iter().rev() {
+            let mut m = 0u32;
+            let a = post_first[node] as usize;
+            let c = post_count[node] as usize;
+            for k in a..a + c {
+                m = m.max(posts[k].freq);
+            }
+            let ca = child_first[node] as usize;
+            let cn = child_count[node] as usize;
+            for k in ca..ca + cn {
+                m = m.max(max_freq[child_node[k] as usize]);
+            }
+            max_freq[node] = m;
+        }
+
+        Dict {
+            syll,
+            child_first,
+            child_count,
+            post_first,
+            post_count,
+            max_freq,
+            child_syl,
+            child_node,
+            posts,
+            pool,
+            word_freq: words.iter().map(|&(_, _, f)| f).collect(),
+            bi_prev_id: Vec::new(),
+            bi_prev_total: Vec::new(),
+            bi_first: Vec::new(),
+            bi_pairs: Vec::new(),
+        }
+    }
+
+    fn build_bigram(pairs: &[(u32, u32, u32)]) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<(u32, u32)>) {
+        let mut t: Vec<(u32, u32, u32)> = pairs.to_vec();
+        t.sort_unstable();
+        let mut bi_prev_id = Vec::new();
+        let mut bi_prev_total = Vec::new();
+        let mut bi_first = Vec::new();
+        let mut bi_pairs: Vec<(u32, u32)> = Vec::new();
+        for (prev, nxt, cnt) in t {
+            if bi_prev_id.last() != Some(&prev) {
+                bi_prev_id.push(prev);
+                bi_first.push(bi_pairs.len() as u32);
+                bi_prev_total.push(0);
+            }
+            *bi_prev_total.last_mut().unwrap() += cnt;
+            bi_pairs.push((nxt, cnt));
+        }
+        (bi_prev_id, bi_prev_total, bi_first, bi_pairs)
+    }
+
+    fn dict_with_bigram(words: &[(&str, &[&str], u32)], pairs: &[(u32, u32, u32)]) -> Dict {
+        let mut d = build_dict(words);
+        let (a, b, c, dd) = build_bigram(pairs);
+        d.bi_prev_id = a;
+        d.bi_prev_total = b;
+        d.bi_first = c;
+        d.bi_pairs = dd;
+        d
+    }
+
+    fn engine(words: &[(&str, &[&str], u32)], pairs: &[(u32, u32, u32)]) -> Engine {
+        Engine::from_dict(dict_with_bigram(words, pairs))
+    }
+
+    fn best_text(eng: &Engine, pinyin: &str) -> Option<String> {
+        eng.decode_best(pinyin)
+            .map(|s| s.words.iter().map(|w| w.1.as_str()).collect())
+    }
+
+    // ---------------- syllable_edit_match / subst_cost ----------------
+
+    #[test]
+    fn edit_exact_match_is_zero_cost() {
+        assert_eq!(syllable_edit_match(b"ni", b"ni", 3.0), Some((0.0, 2)));
+    }
+
+    #[test]
+    fn edit_substitution_has_positive_cost() {
+        let (c, n) = syllable_edit_match(b"nh", b"ni", 3.0).unwrap();
+        assert!(c > 0.0 && c <= 1.0, "cost {c}");
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn edit_insertion_extra_letter() {
+        let (c, n) = syllable_edit_match(b"zni", b"ni", 3.0).unwrap();
+        assert!(close(c, 1.0), "cost {c}");
+        assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn edit_deletion_missing_letter() {
+        let (c, n) = syllable_edit_match(b"ni", b"nih", 3.0).unwrap();
+        assert!(close(c, 1.0), "cost {c}");
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn edit_transposition_cheap() {
+        let (c, n) = syllable_edit_match(b"zhnag", b"zhang", 3.0).unwrap();
+        assert!(close(c, 0.6), "cost {c}");
+        assert_eq!(n, 5);
+    }
+
+    #[test]
+    fn edit_budget_exceeded_is_none() {
+        assert!(syllable_edit_match(b"xyz", b"abc", 1.0).is_none());
+    }
+
+    #[test]
+    fn edit_empty_inputs_are_none() {
+        assert!(syllable_edit_match(b"", b"ni", 3.0).is_none());
+        assert!(syllable_edit_match(b"ni", b"", 3.0).is_none());
+    }
+
+    #[test]
+    fn edit_far_first_letter_is_none() {
+        // "q" can never align to a 5-letter syllable within budget 3
+        assert!(syllable_edit_match(b"q", b"zhang", 3.0).is_none());
+    }
+
+    #[test]
+    fn subst_cost_adjacent_cheaper_than_far() {
+        assert!(subst_cost(b'n', b'm') < subst_cost(b'n', b'q'));
+        assert_eq!(subst_cost(b'a', b'a'), 0.0);
+    }
+
+    // ---------------- Dict::merge / merge_trie ----------------
+
+    #[test]
+    fn merge_disjoint_syllables_unified() {
+        let base = build_dict(&[("我", &["wo"], 100), ("你", &["ni"], 100)]);
+        let ext = build_dict(&[("他", &["ta"], 50)]);
+        let m = Dict::merge(base, ext);
+        assert_eq!(m.syll, vec!["wo", "ni", "ta"]);
+        assert_eq!(m.word_freq, vec![100, 100, 50]);
+        assert_eq!(m.posts.len(), 3);
+    }
+
+    #[test]
+    fn merge_shared_syllable_dedup_and_sorts() {
+        let base = build_dict(&[("我", &["wo"], 100)]);
+        let ext = build_dict(&[("喔", &["wo"], 50)]);
+        let m = Dict::merge(base, ext);
+        assert_eq!(m.syll, vec!["wo"]);
+        assert_eq!(m.word_freq, vec![100, 50]);
+        // both postings at the same node, freq-desc
+        assert_eq!(m.posts.len(), 2);
+        assert_eq!(m.posts[0].freq, 100);
+        assert_eq!(m.posts[1].freq, 50);
+    }
+
+    #[test]
+    fn merge_remaps_ext_word_id_and_pool_offset() {
+        let base = build_dict(&[("我", &["wo"], 100)]);
+        let ext = build_dict(&[("你", &["ni"], 100)]);
+        let m = Dict::merge(base, ext);
+        // ext word id = base_wc(1) + 0 = 1; its pool offset continues after base pool
+        let you = m.posts.iter().find(|p| p.word_id == 1).unwrap();
+        assert_eq!(you.word_off as usize, "我".encode_utf16().count() * 2);
+        let off = you.word_off as usize;
+        let n = you.word_len as usize * 2;
+        let u16s: Vec<u16> = m.pool[off..off + n]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(String::from_utf16_lossy(&u16s), "你");
+    }
+
+    #[test]
+    fn merge_preserves_base_word_ids() {
+        let base = build_dict(&[("我", &["wo"], 100), ("你", &["ni"], 100)]);
+        let ext = build_dict(&[("他", &["ta"], 50)]);
+        let m = Dict::merge(base, ext);
+        let ids: Vec<u32> = m.posts.iter().map(|p| p.word_id).collect();
+        assert!(ids.contains(&0) && ids.contains(&1) && ids.contains(&2));
+        assert_eq!(m.word_freq.len(), 3);
+    }
+
+    #[test]
+    fn merge_bigram_fast_path_keeps_base() {
+        let base = dict_with_bigram(&[("我", &["wo"], 100), ("你", &["ni"], 100)], &[(0, 1, 5)]);
+        let ext = build_dict(&[("他", &["ta"], 50)]); // no bigram
+        let m = Dict::merge(base, ext);
+        assert_eq!(m.bi_prev_id, vec![0]);
+        assert_eq!(m.bi_pairs, vec![(1, 5)]);
+    }
+
+    #[test]
+    fn merge_bigram_full_merge_remaps_ext() {
+        let base = dict_with_bigram(&[("我", &["wo"], 100), ("你", &["ni"], 100)], &[(0, 1, 5)]);
+        let ext = dict_with_bigram(&[("他", &["ta"], 50)], &[(0, 0, 3)]);
+        let m = Dict::merge(base, ext);
+        // base prev 0 -> (1,5); ext word id 0 remapped to 2 -> prev 2 -> (2,3)
+        assert_eq!(m.bi_prev_id, vec![0, 2]);
+        assert_eq!(m.bi_pairs, vec![(1, 5), (2, 3)]);
+        assert_eq!(m.bi_prev_total, vec![5, 3]);
+    }
+
+    // ---------------- Viterbi decoding ----------------
+
+    #[test]
+    fn decode_best_simple_triple() {
+        let e = engine(&[("我", &["wo"], 100), ("爱", &["ai"], 100), ("你", &["ni"], 100)], &[]);
+        assert_eq!(best_text(&e, "woaini").as_deref(), Some("我爱你"));
+    }
+
+    #[test]
+    fn decode_best_prefers_high_freq_single_word() {
+        let e = engine(
+            &[("你好", &["ni", "hao"], 10000), ("你", &["ni"], 10), ("好", &["hao"], 10)],
+            &[],
+        );
+        assert_eq!(best_text(&e, "nihao").as_deref(), Some("你好"));
+    }
+
+    #[test]
+    fn decode_best_empty_and_unknown_are_none() {
+        let e = engine(&[("你", &["ni"], 100)], &[]);
+        assert!(e.decode_best("").is_none());
+        assert!(e.decode_best("zzz").is_none());
+    }
+
+    #[test]
+    fn decode_kbest_is_sorted_and_bounded() {
+        let e = engine(
+            &[("你好", &["ni", "hao"], 1000), ("你", &["ni"], 100), ("好", &["hao"], 100)],
+            &[],
+        );
+        let kb = e.decode_kbest("nihao", 3);
+        assert!(!kb.is_empty() && kb.len() <= 3);
+        assert_eq!(kb[0].score, e.decode_best("nihao").unwrap().score);
+        for w in kb.windows(2) {
+            assert!(w[0].score >= w[1].score);
+        }
+    }
+
+    #[test]
+    fn decode_bigram_tips_ambiguous_segmentation() {
+        // 先(xian, low) vs 西(xi)+安(an) with a strong bigram (西->安)
+        let e = engine(
+            &[("先", &["xian"], 1), ("西", &["xi"], 100), ("安", &["an"], 100)],
+            &[(1, 2, 1000)],
+        );
+        assert_eq!(best_text(&e, "xian").as_deref(), Some("西安"));
+    }
+
+    #[test]
+    fn decode_respects_apostrophe_boundary() {
+        let e = engine(&[("西安", &["xi", "an"], 100), ("先", &["xian"], 10)], &[]);
+        assert_eq!(best_text(&e, "xi'an").as_deref(), Some("西安"));
+    }
+
+    #[test]
+    fn decode_merge_then_decode_uses_merged_words() {
+        // base has 我/你; ext adds 爱; merged engine must be able to decode 我爱你
+        let base = build_dict(&[("我", &["wo"], 100), ("你", &["ni"], 100)]);
+        let ext = build_dict(&[("爱", &["ai"], 100)]);
+        let m = Dict::merge(base, ext);
+        let e = Engine::from_dict(m);
+        assert_eq!(best_text(&e, "woaini").as_deref(), Some("我爱你"));
+    }
+}
 // 注：部分内容可能由AI生成

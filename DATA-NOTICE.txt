@@ -1,0 +1,26 @@
+PinyinIME 发布包数据声明（Release package data notice）
+========================================================
+
+本发布包（zip）包含以下文件：
+
+  PinyinIME.exe      主程序（Rust 编写，Apache-2.0；Authenticode 自签名）
+  PinyinIME.ico      托盘图标
+  dict/pinyin.bin    缺省词库（二进制，约 34 MiB，始终加载）
+
+dict/pinyin.bin 的数据构成与许可：
+
+  * 词条：jieba 词频表（jieba 项目，MIT；本包只含编译后的词条，不含原始 dict.txt）
+  * 词条：THUOCL 清华大学开放中文词库、wordfreq 中文高频词表、OpenSubtitles 字幕词频
+    —— 许可以各自原发布方条款为准，详见仓库根目录 THIRD_PARTY_NOTICES.md
+  * bigram 段：由 1998《人民日报》标注语料统计派生。
+    **仅供研究 / 自用**；如需公开再分发，请改用「无 bigram / 纯开放语料」版词库。
+
+本包不包含：
+
+  * 用户词库 user.db（首次运行在 exe 同目录本地生成，Windows DPAPI 加密）
+  * 可扩展词库 data/pinyin.bin（可选，需另行获取）
+
+本项目自身代码与文档采用 Apache License 2.0（见仓库根目录 LICENSE）。
+第三方数据版权与许可归各自发布方所有，不在本项目许可范围内。
+
+完整第三方清单：https://github.com/hakehuang/pinyinime/blob/main/THIRD_PARTY_NOTICES.md

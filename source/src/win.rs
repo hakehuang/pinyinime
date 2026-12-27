@@ -174,7 +174,7 @@ fn debug_log(line: String) {
     }
     let stamped = format!("[{:?}] {}\r\n", std::time::SystemTime::now(), line);
     {
-        let mut buf = DBG_LOG.lock().unwrap();
+        let mut buf = DBG_LOG.lock().unwrap_or_else(|e| e.into_inner());
         buf.push_str(&stamped);
         if buf.len() > DBG_CAP_CHARS {
             let cut = buf.len() - DBG_CAP_CHARS;
@@ -356,11 +356,11 @@ pub fn run() {
         let taskbar_created: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
         TASKBAR_CREATED.store(wm::RegisterWindowMessageW(taskbar_created.as_ptr()) as usize, Ordering::SeqCst);
 
-        *APP.lock().unwrap() = Some(app);
+        *APP.lock().unwrap_or_else(|e| e.into_inner()) = Some(app);
 
         {
             let p = dir.join("debug.log");
-            *DBG_LOG_PATH.lock().unwrap() = Some(p);
+            *DBG_LOG_PATH.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
         }
 
         add_tray_icon(hwnd);
@@ -381,7 +381,7 @@ pub fn run() {
             let ext = ext_path.clone();
             std::thread::spawn(move || match Engine::load_with_ext(&base, &ext) {
                 Ok(mut merged) => {
-                    let mut guard = APP.lock().unwrap();
+                    let mut guard = APP.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(app) = guard.as_mut() {
                         merged.transfer_user_model_from(&app.engine);
                         app.engine = merged;
@@ -407,7 +407,7 @@ pub fn run() {
         UnhookWindowsHookEx(hook);
         remove_tray_icon(hwnd);
 
-        let mut guard = APP.lock().unwrap();
+        let mut guard = APP.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(app) = guard.as_mut() {
             app.engine.save_user_model(&app.dict_dir.join("user.db"));
         }
@@ -533,7 +533,7 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_UPDATE => {
             update_window_position(hwnd);
             let show = {
-                let guard = APP.lock().unwrap();
+                let guard = APP.lock().unwrap_or_else(|e| e.into_inner());
                 match guard.as_ref() {
                     Some(app) => app.state.enabled && !app.state.buffer.is_empty(),
                     None => false,
@@ -561,7 +561,7 @@ unsafe extern "system" fn wnd_proc(
             GetCursorPos(&mut pt);
             let mut rc: RECT = std::mem::zeroed();
             GetWindowRect(hwnd, &mut rc);
-            *DRAG_START.lock().unwrap() = (pt.x, pt.y, rc.left, rc.top);
+            *DRAG_START.lock().unwrap_or_else(|e| e.into_inner()) = (pt.x, pt.y, rc.left, rc.top);
             DRAG_ACTIVE.store(true, Ordering::Relaxed);
             DRAG_MANUAL.store(true, Ordering::Relaxed);
             SetCapture(hwnd);
@@ -571,7 +571,7 @@ unsafe extern "system" fn wnd_proc(
             if DRAG_ACTIVE.load(Ordering::Relaxed) {
                 let mut pt: POINT = std::mem::zeroed();
                 GetCursorPos(&mut pt);
-                let (sx, sy, wx, wy) = *DRAG_START.lock().unwrap();
+                let (sx, sy, wx, wy) = *DRAG_START.lock().unwrap_or_else(|e| e.into_inner());
                 let nx = wx + (pt.x - sx);
                 let ny = wy + (pt.y - sy);
                 SetWindowPos(
@@ -616,7 +616,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_APP_LOG => {
-            let snapshot = DBG_LOG.lock().unwrap().clone();
+            let snapshot = DBG_LOG.lock().unwrap_or_else(|e| e.into_inner()).clone();
             SetDlgItemTextW(hwnd, 1, to_wide_null(&snapshot).as_ptr());
             0
         }
@@ -635,7 +635,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER => {
             if wparam == TIMER_SAVE {
-                let mut guard = APP.lock().unwrap();
+                let mut guard = APP.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(app) = guard.as_mut() {
                     if app.state.commits_since_save > 0 {
                         app.engine.save_user_model(&app.dict_dir.join("user.db"));
@@ -673,7 +673,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
-            let mut guard = APP.lock().unwrap();
+            let mut guard = APP.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(app) = guard.as_mut() {
                 app.engine.save_user_model(&app.dict_dir.join("user.db"));
             }
@@ -691,7 +691,12 @@ unsafe extern "system" fn wnd_proc(
 
 unsafe fn show_tray_menu(hwnd: HWND) {
     let menu = CreatePopupMenu();
-    let enabled = APP.lock().unwrap().as_ref().unwrap().state.enabled;
+    let enabled = APP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|a| a.state.enabled)
+        .unwrap_or(false);
     let dbg = debug_on();
     let t0: Vec<u16> = "调试模式\0".encode_utf16().collect();
     let t1: Vec<u16> = if enabled { "关闭中文输入\0" } else { "开启中文输入\0" }.encode_utf16().collect();
@@ -712,7 +717,7 @@ fn toggle_debug() {
     if now {
         ensure_debug_window();
         debug_log("=== debug mode ON ===".into());
-        if let Some(app) = APP.lock().unwrap().as_ref() {
+        if let Some(app) = APP.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             let w = app.engine.gate_weights();
             debug_log(format!(
                 "gate weights: ctx={:.4} len={:.4} user={:.4} repeat={:.4}",
@@ -813,7 +818,7 @@ unsafe extern "system" fn debug_wnd_proc(
 }
 
 fn toggle_enabled() {
-    let mut guard = APP.lock().unwrap();
+    let mut guard = APP.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(app) = guard.as_mut() {
         app.state.enabled = !app.state.enabled;
         app.state.buffer.clear();
@@ -919,7 +924,7 @@ unsafe fn update_window_position(hwnd: HWND) {
 }
 
 unsafe fn paint_candidates(hdc: HDC, rc: &RECT) {
-    let guard = APP.lock().unwrap();
+    let guard = APP.lock().unwrap_or_else(|e| e.into_inner());
     let app = match guard.as_ref() {
         Some(a) => a,
         None => {
@@ -1013,43 +1018,52 @@ struct KBDLLHOOKSTRUCT {
 }
 
 unsafe extern "system" fn keybd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if ncode >= 0 && !SENDING.load(Ordering::SeqCst) {
-        let kbd = &*(lparam as *const KBDLLHOOKSTRUCT);
-        if kbd.flags & LLKHF_INJECTED as u32 == 0 {
-            let vk = kbd.vk_code;
-            let is_down = wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize;
-            let is_up = wparam == WM_KEYUP as usize || wparam == WM_SYSKEYUP as usize;
+    // A panic must never unwind across the FFI / hook boundary (that would abort
+    // the whole process and take the IME down). If anything below panics on a
+    // malformed input, fall back to passing the key through unchanged.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Option<isize> {
+        if ncode >= 0 && !SENDING.load(Ordering::SeqCst) {
+            let kbd = &*(lparam as *const KBDLLHOOKSTRUCT);
+            if kbd.flags & LLKHF_INJECTED as u32 == 0 {
+                let vk = kbd.vk_code;
+                let is_down = wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize;
+                let is_up = wparam == WM_KEYUP as usize || wparam == WM_SYSKEYUP as usize;
 
-            // Ctrl+Alt+Shift (and nothing else) toggles CN/EN.
-            // NOTE: do NOT swallow the chord's own keys — pass both down/up
-            // through so the foreground app never sees a stuck Ctrl/Alt/Shift.
-            if is_ctrl_vk(vk) || is_alt_vk(vk) {
-                // a fresh Ctrl or Alt press cannot carry a chord from before
-                if is_down {
+                // Ctrl+Alt+Shift (and nothing else) toggles CN/EN.
+                // NOTE: do NOT swallow the chord's own keys — pass both down/up
+                // through so the foreground app never sees a stuck Ctrl/Alt/Shift.
+                if is_ctrl_vk(vk) || is_alt_vk(vk) {
+                    // a fresh Ctrl or Alt press cannot carry a chord from before
+                    if is_down {
+                        TOGGLE_ARMED.store(false, Ordering::SeqCst);
+                    }
+                } else if is_shift_vk(vk) {
+                    if is_down {
+                        let ctrl_down =
+                            unsafe { GetAsyncKeyState(0x11) as u16 & 0x8000 != 0 }; // VK_CONTROL
+                        let alt_down =
+                            unsafe { GetAsyncKeyState(0x12) as u16 & 0x8000 != 0 }; // VK_MENU
+                        TOGGLE_ARMED.store(ctrl_down && alt_down, Ordering::SeqCst);
+                    } else if is_up && TOGGLE_ARMED.load(Ordering::SeqCst) {
+                        TOGGLE_ARMED.store(false, Ordering::SeqCst);
+                        toggle_enabled();
+                    }
+                } else if is_down {
+                    // any other key between Ctrl+Alt+Shift down and Shift up breaks the chord
                     TOGGLE_ARMED.store(false, Ordering::SeqCst);
                 }
-            } else if is_shift_vk(vk) {
-                if is_down {
-                    let ctrl_down =
-                        unsafe { GetAsyncKeyState(0x11) as u16 & 0x8000 != 0 }; // VK_CONTROL
-                    let alt_down =
-                        unsafe { GetAsyncKeyState(0x12) as u16 & 0x8000 != 0 }; // VK_MENU
-                    TOGGLE_ARMED.store(ctrl_down && alt_down, Ordering::SeqCst);
-                } else if is_up && TOGGLE_ARMED.load(Ordering::SeqCst) {
-                    TOGGLE_ARMED.store(false, Ordering::SeqCst);
-                    toggle_enabled();
-                }
-            } else if is_down {
-                // any other key between Ctrl+Alt+Shift down and Shift up breaks the chord
-                TOGGLE_ARMED.store(false, Ordering::SeqCst);
-            }
 
-            if handle_key(vk, is_down, is_up) == KeyAction::Swallow {
-                return 1;
+                if handle_key(vk, is_down, is_up) == KeyAction::Swallow {
+                    return Some(1);
+                }
             }
         }
+        None
+    }));
+    match result {
+        Ok(Some(1)) => 1,
+        _ => wm::CallNextHookEx(0, ncode, wparam, lparam),
     }
-    wm::CallNextHookEx(0, ncode, wparam, lparam)
 }
 
 fn is_shift_vk(vk: u32) -> bool {
@@ -1103,7 +1117,7 @@ fn handle_key(vk: u32, is_down: bool, is_up: bool) -> KeyAction {
 }
 
 fn handle_key_inner(vk: u32, is_down: bool, is_up: bool) -> (KeyAction, usize, bool) {
-    let mut guard = APP.lock().unwrap();
+    let mut guard = APP.lock().unwrap_or_else(|e| e.into_inner());
     let app = match guard.as_mut() {
         Some(a) => a,
         None => return (KeyAction::Pass, 0, false),
