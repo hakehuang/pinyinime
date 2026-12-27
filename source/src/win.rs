@@ -15,7 +15,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
+    POINT, RECT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
     FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, SelectObject, SetBkMode,
@@ -23,6 +26,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, ReleaseCapture, SendInput, SetCapture, UnregisterHotKey,
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
@@ -272,6 +276,19 @@ fn punct_char(vk: u32, shift: bool, quote_open: &mut bool) -> Option<Vec<u16>> {
 
 pub fn run() {
     unsafe {
+        // Single instance: a session-local named mutex. A second copy would
+        // install a second WH_KEYBOARD_LL hook and double-handle every key, so
+        // bail out immediately if an instance is already running.
+        let mutex_name: Vec<u16> = "Local\\PinyinIME_SingleInstance\0".encode_utf16().collect();
+        let single_mutex: HANDLE = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
+        if single_mutex == 0 || GetLastError() == ERROR_ALREADY_EXISTS {
+            if single_mutex != 0 {
+                CloseHandle(single_mutex);
+            }
+            MessageBoxSimple("拼音IME 已在运行：请勿重复启动。退出请在托盘图标上点右键 → 退出");
+            return;
+        }
+
         let hinst: HINSTANCE = GetModuleHandleW(std::ptr::null());
 
         let exe = exe_path();
@@ -394,6 +411,8 @@ pub fn run() {
         if let Some(app) = guard.as_mut() {
             app.engine.save_user_model(&app.dict_dir.join("user.db"));
         }
+
+        CloseHandle(single_mutex);
     }
 }
 
