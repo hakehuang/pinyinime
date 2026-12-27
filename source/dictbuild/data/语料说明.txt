@@ -34,5 +34,5 @@ build_dict.py 自动发现（文件名匹配 corpus_*.txt），用于统计相�
   `corpus_*.txt` 即可）。第三方组件与数据许可汇总见仓库根目录 `THIRD_PARTY_NOTICES.md`。
 
 Copyright (c) 2026 Hake Huang <hakehuang@gmail.com>
-author : Hake Huang <hakehuang@gmail.com> zephyrtos.cn working group. all rights reserved.
+author : Hake Huang <hakehuang@gmail.com> zephyrrtos.cn working group. all rights reserved.
 SPDX-License-Identifier: Apache-2.0

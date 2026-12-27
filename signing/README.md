@@ -56,4 +56,4 @@ signtool verify /pa "C:\Apps\dsh\PinyinIME\PinyinIME.exe"
 
 本项目采用 **Apache License 2.0**（见仓库根目录 `LICENSE`）。
 Copyright (c) 2026 Hake Huang <hakehuang@gmail.com>
-author : Hake Huang <hakehuang@gmail.com> zephyrtos.cn working group. all rights reserved.
+author : Hake Huang <hakehuang@gmail.com> zephyrrtos.cn working group. all rights reserved.

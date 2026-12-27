@@ -95,6 +95,6 @@
 本项目采用 **Apache License 2.0**，完整条款见仓库根目录 [LICENSE](LICENSE)。
 
 Copyright (c) 2026 Hake Huang <hakehuang@gmail.com>
-author : Hake Huang <hakehuang@gmail.com> zephyrtos.cn working group. all rights reserved.
+author : Hake Huang <hakehuang@gmail.com> zephyrrtos.cn working group. all rights reserved.
 
 第三方数据（jieba 词表、THUOCL、wordfreq、OpenSubtitles 词频、人民日报标注语料、pypinyin）的版权与许可归各自发布方所有，不在本项目许可范围内。

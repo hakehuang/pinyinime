@@ -1,6 +1,6 @@
 # PinyinIME：一个完全离线、单文件的 Windows 拼音输入法 —— 算法与架构设计
 
-> 作者：Hake Huang <hakehuang@gmail.com>（zephyrtos.cn working group）
+> 作者：Hake Huang <hakehuang@gmail.com>（zephyrrtos.cn working group）
 > 许可：Apache License 2.0（见仓库根目录 `LICENSE`）
 > 代码：`source/`（Rust）；词库构建：`source/dictbuild/`
 
