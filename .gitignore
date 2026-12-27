@@ -18,6 +18,7 @@ debug.log
 
 # ===== 发布/生成产物（可重新构建或生成）=====
 PinyinIME.exe
+PinyinIME.ico
 dict/pinyin.bin
 data/pinyin.bin
 

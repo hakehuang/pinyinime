@@ -83,6 +83,11 @@
 **通用的自己动手签名流程**（OpenSSL 生成证书 → osslsigncode 签名 → 让本机信任）见
 [`signing/authenticode-guide.md`](signing/authenticode-guide.md)。
 
+图标：exe 的应用图标（资源 ID 1）由 `source/app.rc` + `source/build.rs` 把
+`source/PinyinIME.ico` 嵌入；托盘图标在运行时优先读 exe 同目录的 `PinyinIME.ico`
+（`_build.bat` 会自动复制，想换托盘图标直接替换该文件即可），读不到就回退系统默认。
+图标源文件与生成脚本在 `source/icon/`（`make_icon.py`，需 pillow + numpy）。
+
 > 注：部分内容可能由AI生成
 
 ## 许可

@@ -36,14 +36,16 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow,
     DispatchMessageW, GetClassNameW, GetCursorPos, GetDlgItem, GetForegroundWindow, GetMessageW,
     GetParent, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
-    MoveWindow, SendMessageW, SetDlgItemTextW, SetForegroundWindow,
+    LoadImageW, MoveWindow, SendMessageW, SetDlgItemTextW, SetForegroundWindow,
     SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
-    ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GUITHREADINFO, GWL_STYLE, HHOOK, HMENU,
-    HWND_TOPMOST,
-    IDC_ARROW, IDI_APPLICATION, LLKHF_INJECTED, MSG, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GUITHREADINFO, GWL_STYLE, HHOOK, HICON,
+    HMENU, HWND_TOPMOST, IMAGE_ICON,
+    IDC_ARROW, IDI_APPLICATION, LLKHF_INJECTED, LR_LOADFROMFILE, MSG, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WM_APP, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY,
     WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_RBUTTONDOWN, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_PAINT, WNDCLASSW, WS_CHILD,
@@ -402,6 +404,23 @@ fn exe_path() -> PathBuf {
     }
 }
 
+/// Load the app icon from `PinyinIME.ico` next to the exe, falling back to the
+/// system default application icon. Returns (icon, owned): an owned icon (loaded
+/// from file) must be DestroyIcon'd; the shared default must NOT be destroyed.
+fn load_app_icon() -> (HICON, bool) {
+    unsafe {
+        let mut path = exe_path();
+        path.set_file_name("PinyinIME.ico");
+        let wide = to_wide_null(path.to_string_lossy().as_ref());
+        let h = LoadImageW(0, wide.as_ptr(), IMAGE_ICON, 0, 0, LR_LOADFROMFILE);
+        if h != 0 {
+            (h as HICON, true)
+        } else {
+            (wm::LoadIconW(0, IDI_APPLICATION), false)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // tray
 
@@ -418,7 +437,8 @@ unsafe fn add_tray_icon(hwnd: HWND) {
     nid.uID = ID_TRAY;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_APP_TRAY;
-    nid.hIcon = wm::LoadIconW(0, IDI_APPLICATION);
+    let (hicon, owned) = load_app_icon();
+    nid.hIcon = hicon;
     let tip: Vec<u16> = "拼音IME - Ctrl+Alt+Shift 切换中英\0".encode_utf16().collect();
     let (a, _) = nid.szTip.split_at_mut(tip.len());
     a.copy_from_slice(&tip);
@@ -431,6 +451,10 @@ unsafe fn add_tray_icon(hwnd: HWND) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    // The shell keeps its own copy; free an icon we loaded from a file.
+    if owned {
+        DestroyIcon(hicon);
     }
     if !added {
         eprintln!("tray: Shell_NotifyIconW(NIM_ADD) failed");
