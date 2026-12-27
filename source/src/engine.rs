@@ -5,10 +5,13 @@
 //     Every node stores the max posting freq of its subtree for DFS pruning.
 //   * Word candidates: DFS collecting postings (freq-desc sorted per node).
 //   * Sentence decoding: word lattice over keystroke positions + Bayesian MAP
-//     decoding (Viterbi) with a bigram language model:
-//         P(w2|w1) = (c12 + a * P_eff(w2)) / (c1 + a)
-//     Unigram prior with Dirichlet-style pseudo-count blending of user data:
-//         count_eff(w) = freq(w) + K * user_count(w)
+//     decoding (Viterbi, beam-pruned) with a bigram language model using
+//     Jelinek-Mercer (λ) interpolation instead of hard backoff:
+//         P(w2|w1) = λ * c12/c1 + (1-λ) * P_eff(w2)      (c1 > 0)
+//         P(w2|w1) = P_eff(w2)                            (c1 == 0)
+//     Unigram prior with an adaptive (CICHistory-style) pseudo-count weight
+//     that grows with the volume of user history:
+//         count_eff(w) = freq(w) + K(t) * user_count(w)
 //   * Fuzzy pinyin (zh/z, ch/c, sh/s, n/l, f/h, an/ang, ...) is expanded at
 //     build time into extra trie postings flagged FUZZY and penalized at query.
 
@@ -19,9 +22,46 @@ pub const FLAG_EXACT: u8 = 1;
 pub const FLAG_FUZZY: u8 = 2;
 
 const FUZZY_PENALTY: f64 = 2.0; // nats subtracted from fuzzy postings
-const USER_K_UNI: f64 = 1000.0; // user unigram pseudo-count weight
-const USER_K_BI: f64 = 100.0;   // user bigram pseudo-count weight
-const BIGRAM_ALPHA: f64 = 2.0;  // bigram smoothing toward unigram
+
+// Bigram λ interpolation (libpinyin-style): one parameter, A/B-able with
+// IME_LAMBDA=<0..1> in debug runs.
+const BIGRAM_LAMBDA: f64 = 0.7;
+
+/// Jelinek-Mercer interpolation weight for the bigram model.
+fn bigram_lambda() -> f64 {
+    static L: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *L.get_or_init(|| {
+        std::env::var("IME_LAMBDA")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or(BIGRAM_LAMBDA)
+    })
+}
+
+// Viterbi beam width (sunpinyin-style heap pruning): only the strongest states
+// at each keystroke position are expanded. A/B with IME_BEAM=<n>.
+const BEAM_WIDTH: usize = 32;
+
+fn beam_width() -> usize {
+    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        std::env::var("IME_BEAM")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&v| v >= 2)
+            .unwrap_or(BEAM_WIDTH)
+    })
+}
+
+// Adaptive user-model pseudo-count weights: trust the user's own history more
+// as it accumulates instead of a fixed K from day one. K ramps from BASE to
+// MAX with a saturating n/(n+HALF) curve.
+const USER_K_UNI_BASE: f64 = 200.0;
+const USER_K_UNI_MAX: f64 = 4000.0;
+const USER_K_BI_BASE: f64 = 20.0;
+const USER_K_BI_MAX: f64 = 400.0;
+const USER_K_HALF: f64 = 2000.0; // history volume at the ramp midpoint
 
 // user-model database (single binary file, replaces user_uni.txt/user_bi.txt/user_gate.txt)
 //
@@ -138,6 +178,10 @@ pub struct Engine {
     // the top candidate (pairwise preference learning).
     gate_w: [f64; N_GATE],
     last_wid: Option<u32>,
+    // backoff pointer cache: (prev word id, bigram prev index or -1). Lets the
+    // hot bigram lookups reuse one binary search across all successors of the
+    // same context (sunpinyin-style "backoff pointer").
+    bi_prev_cache: std::cell::Cell<(u32, i64)>,
     // --- append-only delta log (kv-cache style WAL) ---
     pending_log: Vec<u8>,       // serialized deltas not yet flushed to disk
     flushed_delta_bytes: usize, // delta bytes already appended since last compaction
@@ -212,6 +256,7 @@ impl Engine {
             user_bi_total: Default::default(),
             gate_w: [0.0; N_GATE],
             last_wid: None,
+            bi_prev_cache: std::cell::Cell::new((0, -2)),
             pending_log: Vec::new(),
             flushed_delta_bytes: 0,
         };
@@ -447,6 +492,14 @@ impl Engine {
             "gate: ctx={:.3} len={:.3} user={:.3} repeat={:.3}\n",
             w[0], w[1], w[2], w[3]
         ));
+        out.push_str(&format!(
+            "lm: lambda={:.2} beam={} k_uni={:.1} k_bi={:.1} (user_uni_total={})\n",
+            bigram_lambda(),
+            beam_width(),
+            self.k_uni(),
+            self.k_bi(),
+            self.user_uni_total
+        ));
 
         let items = self.suggest(letters, max_items);
         out.push_str(&format!("candidates ({}):\n", items.len()));
@@ -639,8 +692,9 @@ impl Engine {
         let mut x = [0.0; N_GATE];
         x[0] = match self.last_wid {
             Some(w1) => {
-                let bg = self.bigram_logp(w1, wid, lnz);
-                if self.bigram_count(w1, wid) > 0 { bg - uni } else { 0.0 }
+                // soft signal from the λ-interpolated bigram (no hard backoff):
+                // unseen pairs fall back smoothly toward the unigram prior
+                self.bigram_logp(w1, wid, lnz) - uni
             }
             None => 0.0,
         };
@@ -712,8 +766,21 @@ impl Engine {
         None
     }
 
+    /// Adaptive unigram pseudo-count weight (CICHistory-style): the user model
+    /// earns more weight as the user's history volume grows.
+    fn k_uni(&self) -> f64 {
+        let n = self.user_uni_total as f64;
+        USER_K_UNI_BASE + (USER_K_UNI_MAX - USER_K_UNI_BASE) * (n / (n + USER_K_HALF))
+    }
+
+    /// Adaptive bigram pseudo-count weight.
+    fn k_bi(&self) -> f64 {
+        let n = self.user_uni_total as f64;
+        USER_K_BI_BASE + (USER_K_BI_MAX - USER_K_BI_BASE) * (n / (n + USER_K_HALF))
+    }
+
     fn recompute_ln_eff(&mut self) {
-        let k = USER_K_UNI;
+        let k = self.k_uni();
         for w in 0..self.ln_eff.len() {
             let eff = self.dict.word_freq[w] as f64 + k * self.user_uni[w] as f64;
             self.ln_eff[w] = eff.max(1e-9).ln() as f32;
@@ -721,7 +788,7 @@ impl Engine {
     }
 
     fn ln_z(&self) -> f64 {
-        (self.uni_total + USER_K_UNI * self.user_uni_total as f64).ln()
+        (self.uni_total + self.k_uni() * self.user_uni_total as f64).ln()
     }
 
     // ---------------- text helpers ----------------
@@ -1031,8 +1098,23 @@ impl Engine {
         pos_states[0].push(-1);
 
         let ln_z = self.ln_z();
+        let beam = beam_width();
         for pos in 0..l {
-            let wids = std::mem::take(&mut pos_states[pos]);
+            let mut wids = std::mem::take(&mut pos_states[pos]);
+            // Beam pruning: expand only the strongest states at each position.
+            // A pruned state never generated a successor, so dropping it cannot
+            // dangle any backpointer.
+            if wids.len() > beam {
+                wids.sort_by(|a, b| {
+                    let sa = states.get(&(pos, *a)).map_or(f64::NEG_INFINITY, |s| s.score);
+                    let sb = states.get(&(pos, *b)).map_or(f64::NEG_INFINITY, |s| s.score);
+                    sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                for &dead in wids.iter().skip(beam) {
+                    states.remove(&(pos, dead));
+                }
+                wids.truncate(beam);
+            }
             for last_wid in wids {
                 let key = (pos, last_wid);
                 let st = match states.get(&key) {
@@ -1105,19 +1187,31 @@ impl Engine {
         out
     }
 
+    /// λ-interpolated bigram log-probability (Jelinek-Mercer, no hard backoff):
+    ///   P(w2|w1) = λ·c12/c1 + (1-λ)·P_uni(w2)   when the context has mass,
+    ///   P(w2|w1) = P_uni(w2)                     otherwise.
     fn bigram_logp(&self, w1: u32, w2: u32, ln_z: f64) -> f64 {
-        let c12_corpus = self.bigram_count(w1, w2);
-        let c1_corpus = self.bigram_total(w1);
+        let (c12_corpus, c1_corpus) = self.bigram_pair_and_total(w1, w2);
+        let kbi = self.k_bi();
         let c12_user = *self.user_bi.get(&(w1, w2)).unwrap_or(&0) as f64;
         let c1_user = *self.user_bi_total.get(&w1).unwrap_or(&0) as f64;
-        let c12 = c12_corpus as f64 + USER_K_BI * c12_user;
-        let c1 = c1_corpus as f64 + USER_K_BI * c1_user;
+        let c12 = c12_corpus as f64 + kbi * c12_user;
+        let c1 = c1_corpus as f64 + kbi * c1_user;
         let p_uni2 = (self.ln_eff[w2 as usize] as f64 - ln_z).exp();
-        ((c12 + BIGRAM_ALPHA * p_uni2) / (c1 + BIGRAM_ALPHA)).ln()
+        if c1 > 0.0 {
+            let lambda = bigram_lambda();
+            let p = lambda * (c12 / c1) + (1.0 - lambda) * p_uni2;
+            p.max(1e-12).ln()
+        } else {
+            p_uni2.max(1e-12).ln()
+        }
     }
 
-    fn bigram_count(&self, w1: u32, w2: u32) -> u32 {
+    /// One prev-index lookup yields both the pair count and the context total,
+    /// saving one binary search per bigram evaluation.
+    fn bigram_pair_and_total(&self, w1: u32, w2: u32) -> (u32, u32) {
         if let Some(i) = self.bigram_prev_index(w1) {
+            let total = self.dict.bi_prev_total[i];
             let a = self.dict.bi_first[i] as usize;
             let b = if i + 1 < self.dict.bi_first.len() {
                 self.dict.bi_first[i + 1] as usize
@@ -1126,22 +1220,30 @@ impl Engine {
             };
             for &(nid, cnt) in &self.dict.bi_pairs[a..b] {
                 if nid == w2 {
-                    return cnt;
+                    return (cnt, total);
                 }
             }
+            return (0, total);
         }
-        0
+        (0, 0)
     }
 
     fn bigram_total(&self, w1: u32) -> u32 {
-        if let Some(i) = self.bigram_prev_index(w1) {
-            return self.dict.bi_prev_total[i];
+        match self.bigram_prev_index(w1) {
+            Some(i) => self.dict.bi_prev_total[i],
+            None => 0,
         }
-        0
     }
 
     fn bigram_prev_index(&self, w1: u32) -> Option<usize> {
-        self.dict.bi_prev_id.binary_search(&w1).ok()
+        let (cw, ci) = self.bi_prev_cache.get();
+        if ci != -2 && cw == w1 {
+            return if ci >= 0 { Some(ci as usize) } else { None };
+        }
+        let idx = self.dict.bi_prev_id.binary_search(&w1).ok();
+        self.bi_prev_cache
+            .set((w1, match idx { Some(i) => i as i64, None => -1 }));
+        idx
     }
 
     // ---------------- suggestion ----------------
