@@ -377,6 +377,216 @@ fn atomic_write(path: &Path, data: &[u8]) -> bool {
     }
     true
 }
+
+// ---------------------------------------------------------------------------
+// user-model migration (cross-machine) with a hidden digital signature
+//
+// user.db is DPAPI-bound to the current Windows user/machine, so it cannot be
+// copied to another machine directly. `export_user_db` decrypts it into a
+// portable, self-verifying file; `import_user_db` verifies the embedded
+// signature and re-encrypts it for the local user. The signature is "hidden"
+// in the sense that it is a fixed trailing field of the same single file (no
+// separate .sig to manage): the user only ever sees one file.
+//
+// Signature = HMAC-SHA256(key, header || payload), key embedded in this binary.
+// This gives tamper/corruption detection across machines. Because the key is a
+// symmetric constant in the binary it can be extracted by reverse engineering,
+// so this is integrity against accidental corruption and casual tampering, not
+// a defense against a determined forger. (Documented in README.)
+
+const USER_MIGRATE_MAGIC: &[u8; 4] = b"PUMG";
+const USER_MIGRATE_VERSION: u16 = 1;
+const USER_MIGRATE_HEADER: usize = 12; // magic(4)+ver(2)+flags(2)+len(4)
+const USER_MIGRATE_SIG: usize = 32; // trailing hidden HMAC-SHA256
+const USER_MIGRATE_KEY: [u8; 32] = [
+    0xde, 0xd7, 0xec, 0xc0, 0xb0, 0x70, 0x2a, 0xf0, 0xbf, 0x99, 0xad, 0xde, 0xea, 0x91, 0xd7, 0xd1,
+    0xf8, 0xa2, 0xf2, 0x68, 0x1a, 0xd7, 0x64, 0x03, 0xc5, 0xa7, 0x1d, 0xad, 0x9e, 0xc5, 0x19, 0xf5,
+];
+
+/// Self-contained SHA-256 (no external crate).
+mod sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    pub fn digest(data: &[u8]) -> [u8; 32] {
+        let mut h: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        ];
+        let mut msg = data.to_vec();
+        let bit_len = (data.len() as u64) * 8;
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        let mut w = [0u32; 64];
+        for chunk in msg.chunks_exact(64) {
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+            let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+                (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = s0.wrapping_add(maj);
+                hh = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(t1);
+                d = c;
+                c = b;
+                b = a;
+                a = t1.wrapping_add(t2);
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+            h[5] = h[5].wrapping_add(f);
+            h[6] = h[6].wrapping_add(g);
+            h[7] = h[7].wrapping_add(hh);
+        }
+        let mut out = [0u8; 32];
+        for (i, v) in h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+        }
+        out
+    }
+}
+
+/// HMAC-SHA256.
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        k[..32].copy_from_slice(&sha256::digest(key));
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + data.len());
+    for b in k.iter() {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(data);
+    let ih = sha256::digest(&inner);
+    let mut outer = Vec::with_capacity(64 + 32);
+    for b in k.iter() {
+        outer.push(b ^ 0x5c);
+    }
+    outer.extend_from_slice(&ih);
+    sha256::digest(&outer)
+}
+
+/// Constant-time byte comparison (avoid leaking signature match position).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Build a signed migration file from plaintext user.db bytes.
+fn build_migrate_file(plain: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(USER_MIGRATE_HEADER + plain.len() + USER_MIGRATE_SIG);
+    buf.extend_from_slice(USER_MIGRATE_MAGIC);
+    buf.extend_from_slice(&USER_MIGRATE_VERSION.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&(plain.len() as u32).to_le_bytes());
+    buf.extend_from_slice(plain);
+    let sig = hmac_sha256(&USER_MIGRATE_KEY, &buf);
+    buf.extend_from_slice(&sig);
+    buf
+}
+
+/// Verify a migration file's hidden signature and return its payload.
+fn parse_migrate_file(raw: &[u8]) -> Result<Vec<u8>, String> {
+    if raw.len() < USER_MIGRATE_HEADER + USER_MIGRATE_SIG || &raw[..4] != USER_MIGRATE_MAGIC {
+        return Err("迁移文件格式无效（缺少 PUMG 头）".into());
+    }
+    let ver = u16::from_le_bytes([raw[4], raw[5]]);
+    if ver != USER_MIGRATE_VERSION {
+        return Err(format!("不支持的迁移文件版本: {ver}"));
+    }
+    let payload_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+    let sig_start = USER_MIGRATE_HEADER
+        .checked_add(payload_len)
+        .ok_or_else(|| "迁移文件长度溢出".to_string())?;
+    let end = sig_start
+        .checked_add(USER_MIGRATE_SIG)
+        .ok_or_else(|| "迁移文件长度溢出".to_string())?;
+    if end != raw.len() {
+        return Err("迁移文件长度与声明不符".into());
+    }
+    let stored = &raw[sig_start..end];
+    let calc = hmac_sha256(&USER_MIGRATE_KEY, &raw[..sig_start]);
+    if !ct_eq(stored, &calc) {
+        return Err("数字签名校验失败：文件已损坏或被篡改".into());
+    }
+    let payload = &raw[USER_MIGRATE_HEADER..sig_start];
+    if payload.len() < 8 || &payload[..4] != USER_DB_MAGIC {
+        return Err("迁移文件载荷不是有效的用户数据".into());
+    }
+    Ok(payload.to_vec())
+}
+
+/// Export the local user db (DPAPI-wrapped) to a portable, signed migration file.
+pub fn export_user_db(src: &Path, out: &Path) -> Result<(), String> {
+    let raw = fs::read(src).map_err(|e| format!("read {:?}: {e}", src))?;
+    let plain = decode_user_db(&raw)
+        .ok_or_else(|| "user.db 无法解密（可能属于其他 Windows 用户或机器）".to_string())?;
+    if plain.len() < 8 || &plain[..4] != USER_DB_MAGIC {
+        return Err("user.db 内容无效，不是本程序的用户数据".into());
+    }
+    let bytes = build_migrate_file(&plain);
+    if atomic_write(out, &bytes) {
+        Ok(())
+    } else {
+        Err(format!("写入 {:?} 失败", out))
+    }
+}
+
+/// Import a signed migration file: verify the hidden signature, then re-encrypt
+/// the user model for the current Windows user/machine and write it to `dst`.
+pub fn import_user_db(src: &Path, dst: &Path) -> Result<(), String> {
+    let raw = fs::read(src).map_err(|e| format!("read {:?}: {e}", src))?;
+    let plain = parse_migrate_file(&raw)?;
+    // Rollback: keep the previous db as `*.db.bak` before overwriting.
+    if dst.exists() {
+        let bak = dst.with_extension("db.bak");
+        let _ = fs::copy(dst, &bak);
+    }
+    let enc = encode_user_db(&plain);
+    if atomic_write(dst, &enc) {
+        Ok(())
+    } else {
+        Err(format!("写入 {:?} 失败", dst))
+    }
+}
 // beam: classic keyed Viterbi keeps one best state per (position, word_id)
 
 #[derive(Clone, Copy, Debug)]
@@ -731,6 +941,24 @@ impl Engine {
         self.last_wid = other.last_wid;
         self.recompute_ln_eff();
         self.compute_max_ln();
+    }
+
+    /// Clear in-memory user-model state (used before reloading an imported model).
+    pub fn clear_user_model(&mut self) {
+        for v in self.user_uni.iter_mut() {
+            *v = 0;
+        }
+        self.user_bi.clear();
+        self.user_uni_total = 0;
+        self.user_bi_total.clear();
+        self.gate_w = [0.0; N_GATE];
+        self.last_wid = None;
+    }
+
+    /// Reload the user model from disk, replacing the in-memory state.
+    pub fn reload_user_model(&mut self, db_path: &Path) {
+        self.clear_user_model();
+        self.load_user_model(db_path);
     }
 
     pub fn load_user_model(&mut self, db_path: &Path) {
@@ -2678,6 +2906,85 @@ mod tests {
         assert_eq!(xian.word_off as usize, "西安".encode_utf16().count() * 2);
         assert_eq!(cc[1], 1); // xi node has exactly one child (an)
         let _ = cf;
+    }
+
+    // ---------------- user-model migration: sha256/hmac/migrate ----------------
+
+    #[test]
+    fn sha256_known_vector() {
+        let d = sha256::digest(b"abc");
+        let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn hmac_sha256_rfc4231_vector() {
+        let key = [0x0bu8; 20];
+        let mac = hmac_sha256(&key, b"Hi There");
+        let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+    }
+
+    #[test]
+    fn migrate_file_detects_tampering_and_truncation() {
+        let plain = b"PUDB\x02\x00\x00\x00hello-payload".to_vec();
+        let file = build_migrate_file(&plain);
+        assert_eq!(parse_migrate_file(&file).unwrap(), plain);
+
+        // flip a payload byte -> signature mismatch
+        let mut bad = file.clone();
+        bad[USER_MIGRATE_HEADER + 2] ^= 0x01;
+        assert!(parse_migrate_file(&bad).is_err());
+
+        // truncate by one byte -> length mismatch
+        assert!(parse_migrate_file(&file[..file.len() - 1]).is_err());
+
+        // wrong magic
+        let mut nohdr = file.clone();
+        nohdr[0] = b'X';
+        assert!(parse_migrate_file(&nohdr).is_err());
+
+        // corrupt payload_len field
+        let mut lenbad = file.clone();
+        lenbad[8] ^= 0x10;
+        assert!(parse_migrate_file(&lenbad).is_err());
+    }
+
+    #[test]
+    fn user_migrate_roundtrip_preserves_counts() {
+        let dir = std::env::temp_dir().join(format!(
+            "pinyinime_mig_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let src_db = dir.join("user.db");
+        let mig = dir.join("user.migrate.db");
+        let dst_db = dir.join("user2.db");
+
+        let words: &[(&str, &[&str], u32)] = &[("你", &["ni"], 100), ("好", &["hao"], 100)];
+        let mut e = engine(words, &[]);
+        e.user_uni[0] = 5;
+        e.user_uni[1] = 3;
+        e.user_uni_total = 8;
+        e.user_bi.insert((0, 1), 2);
+        e.user_bi_total.insert(0, 2);
+        assert!(e.save_user_model(&src_db));
+
+        export_user_db(&src_db, &mig).expect("export");
+        import_user_db(&mig, &dst_db).expect("import");
+
+        let mut e2 = engine(words, &[]);
+        e2.load_user_model(&dst_db);
+        assert_eq!(e2.user_uni[0], 5);
+        assert_eq!(e2.user_uni[1], 3);
+        assert_eq!(e2.user_uni_total, 8);
+        assert_eq!(e2.user_bi.get(&(0, 1)), Some(&2));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 // 注：部分内容可能由AI生成

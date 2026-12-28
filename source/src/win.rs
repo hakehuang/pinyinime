@@ -10,7 +10,7 @@
 
 #![cfg(windows)]
 
-use crate::engine::{language_pack_by_name, Engine, Item};
+use crate::engine::{export_user_db, import_user_db, language_pack_by_name, Engine, Item};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -97,6 +97,8 @@ static DRAG_START: Mutex<(i32, i32, i32, i32)> = Mutex::new((0, 0, 0, 0));
 
 const MENU_DEBUG: isize = 1003;
 const MENU_ABOUT: isize = 1004;
+const MENU_EXPORT_USER: isize = 1005;
+const MENU_IMPORT_USER: isize = 1006;
 const WM_APP_LOG: u32 = WM_APP + 3;
 const HOTKEY_DEBUG: i32 = 1;
 const DBG_CAP_CHARS: usize = 120_000;
@@ -240,6 +242,7 @@ const MOD_CONTROL: u32 = 0x2;
 const MF_CHECKED: u32 = 0x8;
 const MF_STRING: u32 = 0x0;
 const MF_POPUP: u32 = 0x10;
+const MF_SEPARATOR: u32 = 0x800;
 // Language submenu ids occupy [MENU_LANG_BASE, MENU_LANG_BASE + 100).
 const MENU_LANG_BASE: isize = 1100;
 
@@ -563,6 +566,11 @@ unsafe fn MessageBoxSimple(text: &str) {
     wm::MessageBoxW(0, t.as_ptr(), cap.as_mut_ptr(), 0);
 }
 
+/// Public message box for the CLI paths in main.rs.
+pub fn info_box(text: &str) {
+    unsafe { MessageBoxSimple(text) }
+}
+
 /// Show the version + copyright box (tray menu → 关于).
 unsafe fn show_about() {
     let text = format!(
@@ -577,6 +585,66 @@ unsafe fn show_about() {
         env!("CARGO_PKG_VERSION"),
     );
     MessageBoxSimple(&text);
+}
+
+/// True if a PinyinIME GUI instance currently holds the single-instance mutex.
+pub fn single_instance_running() -> bool {
+    unsafe {
+        let name: Vec<u16> = "Local\\PinyinIME_SingleInstance\0".encode_utf16().collect();
+        let m = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if m == 0 {
+            return false;
+        }
+        let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+        CloseHandle(m);
+        exists
+    }
+}
+
+const MIGRATE_FILE: &str = "user.migrate.db";
+
+/// Tray menu → 导出用户数据: write the current language's user model to a
+/// portable, signed `user.migrate.db` next to the exe.
+unsafe fn menu_export_user() {
+    let (dir, lang) = match APP.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(a) => (a.dict_dir.clone(), a.lang.clone()),
+        None => return,
+    };
+    let src = user_db_path(&dir, &lang);
+    if !src.exists() {
+        MessageBoxSimple("还没有可导出的用户数据（user.db 不存在）。");
+        return;
+    }
+    let out = dir.join(MIGRATE_FILE);
+    match export_user_db(&src, &out) {
+        Ok(()) => MessageBoxSimple(&format!("已导出用户数据到：\n{}", out.display())),
+        Err(e) => MessageBoxSimple(&format!("导出失败：{e}")),
+    }
+}
+
+/// Tray menu → 导入用户数据: verify the signed `user.migrate.db`, re-encrypt it
+/// for this machine, and reload the running engine.
+unsafe fn menu_import_user() {
+    let (dir, lang) = match APP.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(a) => (a.dict_dir.clone(), a.lang.clone()),
+        None => return,
+    };
+    let src = dir.join(MIGRATE_FILE);
+    if !src.exists() {
+        MessageBoxSimple(&format!("未找到迁移文件：\n{}", src.display()));
+        return;
+    }
+    let dst = user_db_path(&dir, &lang);
+    match import_user_db(&src, &dst) {
+        Ok(()) => {
+            let mut guard = APP.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(app) = guard.as_mut() {
+                app.engine.reload_user_model(&dst);
+            }
+            MessageBoxSimple("导入成功，用户模型已重新加载。");
+        }
+        Err(e) => MessageBoxSimple(&format!("导入失败：{e}")),
+    }
 }
 
 fn exe_path() -> PathBuf {
@@ -765,6 +833,10 @@ unsafe extern "system" fn wnd_proc(
                 DestroyWindow(hwnd);
             } else if id == MENU_ABOUT {
                 show_about();
+            } else if id == MENU_EXPORT_USER {
+                menu_export_user();
+            } else if id == MENU_IMPORT_USER {
+                menu_import_user();
             } else if id >= MENU_LANG_BASE && id < MENU_LANG_BASE + 100 {
                 let idx = (id - MENU_LANG_BASE) as usize;
                 let langs = APP
@@ -891,6 +963,14 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let sub_label: Vec<u16> = "切换语言\0".encode_utf16().collect();
     AppendMenuW(menu, MF_POPUP | MF_STRING, sub as usize, sub_label.as_ptr());
 
+    // User-model migration (cross-machine, signature-verified).
+    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    let t_export: Vec<u16> = "导出用户数据…\0".encode_utf16().collect();
+    let t_import: Vec<u16> = "导入用户数据…\0".encode_utf16().collect();
+    AppendMenuW(menu, 0, MENU_EXPORT_USER as usize, t_export.as_ptr());
+    AppendMenuW(menu, 0, MENU_IMPORT_USER as usize, t_import.as_ptr());
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     let t3: Vec<u16> = "关于 PinyinIME…\0".encode_utf16().collect();
     AppendMenuW(menu, 0, MENU_ABOUT as usize, t3.as_ptr());
     AppendMenuW(menu, 0, MENU_EXIT as usize, t2.as_ptr());

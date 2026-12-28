@@ -18,7 +18,93 @@ use engine::Engine;
 
 #[cfg(windows)]
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() > 1 {
+        match args[1].as_str() {
+            "--export-user" => std::process::exit(cli_migrate(&args, true)),
+            "--import-user" => std::process::exit(cli_migrate(&args, false)),
+            "--help" | "-h" => {
+                win::info_box(
+                    "用法:\n  PinyinIME                        启动输入法\n  \
+                     PinyinIME --export-user [文件]    导出用户数据（默认 user.migrate.db）\n  \
+                     PinyinIME --import-user [文件]    导入用户数据\n  \
+                     PinyinIME --lang <语言>           配合导出/导入：指定语言（默认 pinyin）",
+                );
+                return;
+            }
+            _ => {}
+        }
+    }
     win::run();
+}
+
+/// Resolve the exe's directory (where user.db / user.migrate.db live).
+#[cfg(windows)]
+fn exe_dir() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// Handle `--export-user` / `--import-user` from the command line. Returns the
+/// process exit code (0 ok, 1 error).
+#[cfg(windows)]
+fn cli_migrate(args: &[String], export: bool) -> i32 {
+    let dir = exe_dir();
+    let mut lang = "pinyin".to_string();
+    let mut path_arg: Option<String> = None;
+    let mut i = 2;
+    while i < args.len() {
+        if args[i] == "--lang" && i + 1 < args.len() {
+            lang = args[i + 1].clone();
+            i += 2;
+        } else if !args[i].starts_with("--") && path_arg.is_none() {
+            path_arg = Some(args[i].clone());
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    let db = if lang == "pinyin" {
+        dir.join("user.db")
+    } else {
+        dir.join(format!("user.{lang}.db"))
+    };
+    let default_mig = dir.join("user.migrate.db");
+    if export {
+        let out = path_arg
+            .map(std::path::PathBuf::from)
+            .unwrap_or(default_mig);
+        match engine::export_user_db(&db, &out) {
+            Ok(()) => {
+                win::info_box(&format!("已导出用户数据到：\n{}", out.display()));
+                0
+            }
+            Err(e) => {
+                win::info_box(&format!("导出失败：{e}"));
+                1
+            }
+        }
+    } else {
+        if win::single_instance_running() {
+            win::info_box("请先退出正在运行的 PinyinIME，再执行导入。");
+            return 1;
+        }
+        let src = path_arg
+            .map(std::path::PathBuf::from)
+            .unwrap_or(default_mig);
+        match engine::import_user_db(&src, &db) {
+            Ok(()) => {
+                win::info_box(&format!("导入成功：\n{}", db.display()));
+                0
+            }
+            Err(e) => {
+                win::info_box(&format!("导入失败：{e}"));
+                1
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
