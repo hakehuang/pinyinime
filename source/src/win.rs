@@ -637,9 +637,14 @@ unsafe fn menu_import_user() {
     let dst = user_db_path(&dir, &lang);
     match import_user_db(&src, &dst) {
         Ok(()) => {
-            let mut guard = APP.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(app) = guard.as_mut() {
-                app.engine.reload_user_model(&dst);
+            // Drop the APP guard BEFORE the message box: MessageBox pumps
+            // messages (WM_TIMER etc.), whose handlers also lock APP. Holding
+            // the guard across MessageBoxSimple deadlocks the UI thread.
+            {
+                let mut guard = APP.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(app) = guard.as_mut() {
+                    app.engine.reload_user_model(&dst);
+                }
             }
             MessageBoxSimple("导入成功，用户模型已重新加载。");
         }
