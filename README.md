@@ -18,6 +18,10 @@
 > 在很多设备上比钩子版更"合规"——不会被安全软件当键盘记录器、能进 UWP/现代应用与
 > 部分受限窗口。与钩子版独立共存、共用词库，详见 [`source/tsf/README.md`](source/tsf/README.md)；
 > 构建后以管理员身份运行 `source/tsf/install.ps1` 注册，再在「设置 → 语言 → 中文 → 选项 → 添加键盘」里启用。
+>
+> **安装程序**：`source/installer` 可构建出**自包含**的 `PinyinIME-Setup.exe`（内嵌 TSF DLL + 词库 +
+> 钩子后备程序）：安装到 `%LOCALAPPDATA%\Programs\PinyinIME`、注册 TSF 输入法、写入「添加或删除程序」条目，
+> `--uninstall` 即卸载。构建/说明见 [`source/installer/README.md`](source/installer/README.md)。
 
 ## 使用方法
 

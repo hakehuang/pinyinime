@@ -1,0 +1,40 @@
+# Copyright (c) 2026 Hake Huang <hakehuang@gmail.com>
+# author : Hake Huang <hakehuang@gmail.com> zephyrrtos.cn working group. all rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Licensed under the Apache License, Version 2.0. See the LICENSE file.
+
+# PinyinIME installer — a self-contained Windows setup program.
+#
+# Build-time payload (embedded via build.rs):
+#   PinyinImeTsf.dll (TSF text service), dict/pinyin.bin, data/pinyin.bin,
+#   PinyinIME.exe (hook fallback), PinyinIME.ico
+# Runtime: copies the payload to %ProgramFiles%\PinyinIME, registers the TSF
+# DLL via its DllRegisterServer, writes an Add/Remove-Programs entry and
+# supports --uninstall.
+
+[package]
+name = "pinyin-ime-setup"
+version = "1.0.0"
+edition = "2021"
+
+[[bin]]
+name = "PinyinIME-Setup"
+path = "src/main.rs"
+
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.52.0", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_Security",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "unwind"
+# 注：部分内容可能由AI生成
