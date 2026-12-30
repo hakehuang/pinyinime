@@ -1,0 +1,43 @@
+# Copyright (c) 2026 Hake Huang <hakehuang@gmail.com>
+# author : Hake Huang <hakehuang@gmail.com> zephyrrtos.cn working group. all rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Licensed under the Apache License, Version 2.0. See the LICENSE file.
+
+# PinyinIME TSF — a Text Services Framework (TSF) text service, i.e. a *proper*
+# Windows input method (DLL, loaded in-proc by the apps you type in). This
+# coexists with the WH_KEYBOARD_LL hook version (PinyinIME.exe) and reuses the
+# same ime_engine dictionary/decoder.
+
+[package]
+name = "pinyin-ime-tsf"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "PinyinImeTsf"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+pinyin-ime = { path = ".." }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.52.0", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_TextServices",
+    "Win32_Graphics_Gdi",
+] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "unwind"
+# 注：部分内容可能由AI生成

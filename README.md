@@ -14,6 +14,11 @@
 2. 双击 `PinyinIME.exe`（托盘出现图标）
 3. （可选）开机自启：`Win+R` 输入 `shell:startup`，把 exe 的快捷方式放进去
 
+> **另一个版本：TSF 文本服务版**（正规 Windows 输入法，不用 `WH_KEYBOARD_LL` 全局钩子）。
+> 在很多设备上比钩子版更"合规"——不会被安全软件当键盘记录器、能进 UWP/现代应用与
+> 部分受限窗口。与钩子版独立共存、共用词库，详见 [`source/tsf/README.md`](source/tsf/README.md)；
+> 构建后以管理员身份运行 `source/tsf/install.ps1` 注册，再在「设置 → 语言 → 中文 → 选项 → 添加键盘」里启用。
+
 ## 使用方法
 
 | 按键 | 功能 |
