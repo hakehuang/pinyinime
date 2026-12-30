@@ -15,6 +15,7 @@
 
 mod cand;
 mod com;
+mod dbg;
 mod reg;
 mod service;
 
@@ -77,9 +78,11 @@ pub(crate) fn with_engine<R>(f: impl FnOnce(&mut ime_engine::Engine) -> R) -> Op
             Ok(mut e) => {
                 e.load_user_model(&dir.join("user.tsf.db"));
                 *guard = Some(e);
+                dbg::log(&format!("engine loaded from {}", base.display()));
             }
-            Err(_) => {
+            Err(err) => {
                 // leave None; the input method still runs but produces no candidates
+                dbg::log(&format!("engine load FAILED: {err} (base={})", base.display()));
             }
         }
     }
@@ -212,6 +215,7 @@ pub extern "system" fn DllMain(hinst: HMODULE, reason: u32, _reserved: *mut c_vo
     const DLL_PROCESS_ATTACH: u32 = 1;
     if reason == DLL_PROCESS_ATTACH {
         HINSTANCE_STORE.store(hinst as isize, Ordering::SeqCst);
+        dbg::log("DLL_PROCESS_ATTACH");
     }
     1
 }

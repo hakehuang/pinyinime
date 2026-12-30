@@ -22,6 +22,8 @@ use ime_engine::Item;
 
 const PAGE_SIZE: usize = 9;
 
+static KEY_LOG_COUNT: AtomicUsize = AtomicUsize::new(0);
+
 const VK_BACK: u32 = 0x08;
 const VK_RETURN: u32 = 0x0D;
 const VK_ESCAPE: u32 = 0x1B;
@@ -248,7 +250,10 @@ unsafe extern "system" fn tip_activate(
     (*svc).inner.tid = tid;
 
     let keysink = &mut (*svc).key as *mut Iface as *mut c_void;
-    keystroke_mgr_advise(km, tid, keysink, 1);
+    let adv = keystroke_mgr_advise(km, tid, keysink, 1);
+    crate::dbg::log(&format!(
+        "activate tid={tid} advise={adv:#x} kmgr={km:p}"
+    ));
     S_OK
 }
 
@@ -269,6 +274,7 @@ unsafe extern "system" fn tip_deactivate(this: *mut c_void) -> HR {
     (*svc).inner.page = 0;
     cand::hide();
     crate::save_user_model_now();
+    crate::dbg::log("deactivate");
     S_OK
 }
 
@@ -356,7 +362,16 @@ unsafe extern "system" fn ks_on_key_down(
     let iface = &*(this as *const Iface);
     let svc = iface.obj as *mut TextService;
     let vk = wparam as u32;
-    if !would_eat(svc, vk) {
+    let eat = would_eat(svc, vk);
+    let n = KEY_LOG_COUNT.fetch_add(1, Ordering::Relaxed);
+    if n < 300 {
+        crate::dbg::log(&format!(
+            "keydown vk=0x{vk:02x} eat={} buf_len={}",
+            eat as i32,
+            (&(*svc).inner.buffer).len()
+        ));
+    }
+    if !eat {
         return S_OK;
     }
     *eaten = 1;
@@ -417,6 +432,7 @@ unsafe fn refresh(svc: *mut TextService) {
         return;
     }
     let items = crate::with_engine(|e| e.suggest(&preedit, 30)).unwrap_or_default();
+    crate::dbg::log(&format!("refresh len={} cands={}", preedit.len(), items.len()));
     (*svc).inner.items = items;
     show_page(svc);
 }
@@ -458,14 +474,24 @@ unsafe fn commit_text(svc: *mut TextService, pic: *mut c_void, text: &str) {
         let es = create_edit_session(pic, utf16);
         let mut hr: HR = 0;
         let tid = (*svc).inner.tid;
-        context_request_edit_session(
+        let req = context_request_edit_session(
             pic,
             tid,
             es as *mut c_void,
             TF_ES_SYNC | TF_ES_READWRITE,
             &mut hr,
         );
+        crate::dbg::log(&format!(
+            "commit len={} req={req:#x} hr_session={hr:#x}",
+            text.chars().count()
+        ));
         release(es as *mut c_void);
+    } else {
+        crate::dbg::log(&format!(
+            "commit SKIPPED pic_null={} empty={}",
+            pic.is_null(),
+            text.is_empty()
+        ));
     }
     (*svc).inner.buffer.clear();
     (*svc).inner.items.clear();

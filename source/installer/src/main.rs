@@ -189,7 +189,13 @@ fn do_install(dir: &Path, silent: bool) -> i32 {
             return;
         }
         if let Err(e) = write_file(&dir.join(name), data) {
-            errs.push(format!("{name}: {e}"));
+            if name == "PinyinImeTsf.dll" {
+                errs.push(format!(
+                    "{name}: {e}\n  （DLL 可能被正在使用输入法的程序占用；请关闭这些程序或重启后，再运行安装程序）"
+                ));
+            } else {
+                errs.push(format!("{name}: {e}"));
+            }
         }
     };
     put("PinyinImeTsf.dll", TSF_DLL, &mut errors);

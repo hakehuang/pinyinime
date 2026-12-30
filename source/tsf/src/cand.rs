@@ -22,7 +22,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, GetGUIThreadInfo, RegisterClassW, SetWindowPos,
-    ShowWindow, GUITHREADINFO, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
+    ShowWindow, GUITHREADINFO, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
     SW_SHOWNOACTIVATE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -80,6 +80,7 @@ unsafe fn ensure_window() -> HWND {
         std::ptr::null(),
     );
     ST.with(|st| st.borrow_mut().hwnd = hwnd);
+    crate::dbg::log(&format!("cand window created hwnd={hwnd:#x}"));
     hwnd
 }
 
@@ -100,6 +101,9 @@ pub fn show(preedit: &str, items: &[String], sel: usize) {
         position(hwnd);
         InvalidateRect(hwnd, std::ptr::null(), 1);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        // Re-assert topmost WITHOUT touching position/size. (Without
+        // SWP_NOMOVE|SWP_NOSIZE this call would move to (0,0) and resize to
+        // 0x0, making the window invisible — that was the "看不到输入框" bug.)
         SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -107,7 +111,7 @@ pub fn show(preedit: &str, items: &[String], sel: usize) {
             0,
             0,
             0,
-            (SWP_NOACTIVATE | SWP_NOZORDER) as u32,
+            (SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE) as u32,
         );
     }
 }
@@ -129,13 +133,19 @@ unsafe fn position(hwnd: HWND) {
     let mut pt = POINT { x: 0, y: 0 };
     let mut gui: GUITHREADINFO = std::mem::zeroed();
     gui.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    let mut via_caret = false;
     if GetGUIThreadInfo(GetCurrentThreadId(), &mut gui) != 0 && gui.hwndCaret != 0 {
         pt.x = gui.rcCaret.left;
         pt.y = gui.rcCaret.bottom;
         ClientToScreen(gui.hwndCaret, &mut pt);
+        via_caret = true;
     } else {
         GetCursorPos(&mut pt);
     }
+    crate::dbg::log(&format!(
+        "cand pos=({},{}) via_caret={via_caret} hwnd={hwnd:#x}",
+        pt.x, pt.y
+    ));
     SetWindowPos(hwnd, HWND_TOPMOST, pt.x, pt.y + 2, 300, 56, SWP_NOACTIVATE);
 }
 
