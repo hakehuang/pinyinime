@@ -648,6 +648,10 @@ unsafe extern "system" fn tray_wnd_proc(
                     show_about();
                 } else if id == MENU_EXIT {
                     DestroyWindow(hwnd);
+                } else if id == MENU_EXPORT_USER {
+                    tray_export_user();
+                } else if id == MENU_IMPORT_USER {
+                    tray_import_user();
                 }
                 0
             }
@@ -670,8 +674,13 @@ unsafe extern "system" fn tray_wnd_proc(
 
 unsafe fn show_tray_only_menu(hwnd: HWND) {
     let menu = CreatePopupMenu();
+    let t_export: Vec<u16> = "导出用户数据…\0".encode_utf16().collect();
+    let t_import: Vec<u16> = "导入用户数据…\0".encode_utf16().collect();
     let t_about: Vec<u16> = "关于 PinyinIME（版本）…\0".encode_utf16().collect();
     let t_exit: Vec<u16> = "退出托盘\0".encode_utf16().collect();
+    AppendMenuW(menu, 0, MENU_EXPORT_USER as usize, t_export.as_ptr());
+    AppendMenuW(menu, 0, MENU_IMPORT_USER as usize, t_import.as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     AppendMenuW(menu, 0, MENU_ABOUT as usize, t_about.as_ptr());
     AppendMenuW(menu, 0, MENU_EXIT as usize, t_exit.as_ptr());
     let mut pt: POINT = std::mem::zeroed();
@@ -679,6 +688,41 @@ unsafe fn show_tray_only_menu(hwnd: HWND) {
     SetForegroundWindow(hwnd);
     TrackPopupMenu(menu, 0x0080 | 0x0002, pt.x, pt.y, 0, hwnd, std::ptr::null());
     DestroyMenu(menu);
+}
+
+/// Path of the TSF version's own user model (`user.tsf.db` next to the exe).
+fn tsf_user_db_path() -> PathBuf {
+    let mut p = exe_path();
+    p.set_file_name("user.tsf.db");
+    p
+}
+
+unsafe fn tray_export_user() {
+    let src = tsf_user_db_path();
+    if !src.exists() {
+        MessageBoxSimple("还没有可导出的用户数据（user.tsf.db 不存在）。");
+        return;
+    }
+    let mut out = exe_path();
+    out.set_file_name("user.migrate.db");
+    match export_user_db(&src, &out) {
+        Ok(()) => MessageBoxSimple(&format!("已导出用户数据到：\n{}", out.display())),
+        Err(e) => MessageBoxSimple(&format!("导出失败：{e}")),
+    }
+}
+
+unsafe fn tray_import_user() {
+    let mut src = exe_path();
+    src.set_file_name("user.migrate.db");
+    if !src.exists() {
+        MessageBoxSimple(&format!("未找到迁移文件：\n{}", src.display()));
+        return;
+    }
+    let dst = tsf_user_db_path();
+    match import_user_db(&src, &dst) {
+        Ok(()) => MessageBoxSimple("导入成功；TSF 版用户模型文件已更新（下次加载生效）。"),
+        Err(e) => MessageBoxSimple(&format!("导入失败：{e}")),
+    }
 }
 
 unsafe fn MessageBoxSimple(text: &str) {
