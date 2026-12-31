@@ -53,6 +53,9 @@ pub struct TipVtbl {
     pub release: FnRef,
     pub activate: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> HR,
     pub deactivate: unsafe extern "system" fn(*mut c_void) -> HR,
+    // ITfTextInputProcessorEx (superset of ITfTextInputProcessor) — needed for
+    // immersive/UWP apps (e.g. the taskbar search box).
+    pub activate_ex: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32) -> HR,
 }
 
 #[repr(C)]
@@ -82,6 +85,7 @@ static TIP_VTBL: TipVtbl = TipVtbl {
     release: ts_release,
     activate: tip_activate,
     deactivate: tip_deactivate,
+    activate_ex: tip_activate_ex,
 };
 
 static KEY_VTBL: KeyVtbl = KeyVtbl {
@@ -182,7 +186,10 @@ unsafe extern "system" fn ts_qi(this: *mut c_void, iid: *const GUID, out: *mut *
     let iface = &*(this as *const Iface);
     let svc = iface.obj as *mut TextService;
     let iid = &*iid;
-    if guid_eq(iid, &IID_IUNKNOWN) || guid_eq(iid, &IID_ITfTextInputProcessor) {
+    if guid_eq(iid, &IID_IUNKNOWN)
+        || guid_eq(iid, &IID_ITfTextInputProcessor)
+        || guid_eq(iid, &IID_ITfTextInputProcessorEx)
+    {
         *out = &mut (*svc).tip as *mut Iface as *mut c_void;
         ts_addref(this);
         S_OK
@@ -223,6 +230,20 @@ unsafe extern "system" fn tip_activate(
     ptim: *mut c_void,
     tid: u32,
 ) -> HR {
+    do_activate(this, ptim, tid)
+}
+
+unsafe extern "system" fn tip_activate_ex(
+    this: *mut c_void,
+    ptim: *mut c_void,
+    tid: u32,
+    flags: u32,
+) -> HR {
+    crate::dbg::log(&format!("activate_ex flags={flags:#x}"));
+    do_activate(this, ptim, tid)
+}
+
+unsafe fn do_activate(this: *mut c_void, ptim: *mut c_void, tid: u32) -> HR {
     if ptim.is_null() {
         return E_FAIL;
     }

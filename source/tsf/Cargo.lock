@@ -4,14 +4,14 @@ version = 4
 
 [[package]]
 name = "pinyin-ime"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
 name = "pinyin-ime-tsf"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "pinyin-ime",
  "windows-sys",

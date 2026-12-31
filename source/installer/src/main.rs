@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE,
-    KEY_WRITE, REG_DWORD, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_DWORD, REG_SZ,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_YESNO,
@@ -28,9 +28,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const APP_NAME: &str = "PinyinIME 拼音输入法";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PinyinIME";
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "PinyinIMETray";
 
 static TSF_DLL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/p_tsf.dll"));
 static IME_EXE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/p_ime.exe"));
+static TRAY_EXE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/p_tray.exe"));
 static IME_ICO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/p_ime.ico"));
 static DICT_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/p_dict.bin"));
 static DATA_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/p_data.bin"));
@@ -87,11 +90,11 @@ fn write_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 // --- registry helpers -------------------------------------------------------
 
-unsafe fn open_key(subkey: &str) -> HKEY {
+unsafe fn open_key_root(root: HKEY, subkey: &str) -> HKEY {
     let sk = wide(subkey);
     let mut hk: HKEY = 0;
     let rc = RegCreateKeyExW(
-        HKEY_LOCAL_MACHINE,
+        root,
         sk.as_ptr(),
         0,
         std::ptr::null(),
@@ -106,6 +109,10 @@ unsafe fn open_key(subkey: &str) -> HKEY {
     } else {
         0
     }
+}
+
+unsafe fn open_key(subkey: &str) -> HKEY {
+    open_key_root(HKEY_LOCAL_MACHINE, subkey)
 }
 
 unsafe fn set_str(hk: HKEY, name: &str, data: &str) {
@@ -201,6 +208,7 @@ fn do_install(dir: &Path, silent: bool) -> i32 {
     put("PinyinImeTsf.dll", TSF_DLL, &mut errors);
     put("PinyinIME.exe", IME_EXE, &mut errors);
     put("PinyinIME.ico", IME_ICO, &mut errors);
+    put("PinyinIMETray.exe", TRAY_EXE, &mut errors);
     put("dict/pinyin.bin", DICT_BIN, &mut errors);
     put("data/pinyin.bin", DATA_BIN, &mut errors);
 
@@ -240,6 +248,18 @@ fn do_install(dir: &Path, silent: bool) -> i32 {
         } else {
             errors.push("写入卸载信息失败（无管理员权限？）".to_string());
         }
+
+        // Tray companion: start at login (per-user Run key).
+        if !TRAY_EXE.is_empty() {
+            let rk = open_key_root(HKEY_CURRENT_USER, RUN_KEY);
+            if rk != 0 {
+                let tray_path = dir.join("PinyinIMETray.exe");
+                set_str(rk, RUN_VALUE, &format!("\"{}\"", tray_path.display()));
+                RegCloseKey(rk);
+            } else {
+                errors.push("写入开机启动项失败（托盘图标需手动运行 PinyinIMETray.exe）".to_string());
+            }
+        }
     }
 
     if errors.is_empty() {
@@ -248,7 +268,8 @@ fn do_install(dir: &Path, silent: bool) -> i32 {
              位置：{}\n\n\
              启用方式：\n\
              设置 → 时间和语言 → 语言和区域 → 中文(简体) → 选项 → 添加键盘 → {APP_NAME}\n\
-             然后用 Win+空格 切换到它。",
+             然后用 Win+空格 切换到它。\n\n\
+             托盘：运行 PinyinIMETray.exe（已设为登录自启），右键托盘图标可看「关于（版本）」/退出。",
             dir.display()
         );
         message(&ok, MB_OK | MB_ICONINFORMATION);
@@ -282,10 +303,17 @@ fn do_uninstall(dir: &Path, silent: bool) -> i32 {
         }
     }
 
-    // Remove the Add/Remove Programs entry.
+    // Remove the Add/Remove Programs entry and the per-user login autostart.
     unsafe {
         let k = wide(UNINSTALL_KEY);
         RegDeleteTreeW(HKEY_LOCAL_MACHINE, k.as_ptr());
+        let rk = wide(RUN_KEY);
+        let rv = wide(RUN_VALUE);
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, rk.as_ptr(), rv.as_ptr());
+        // also stop a running tray companion so files can be deleted
+        let _ = std::process::Command::new("taskkill")
+            .args(["/f", "/im", "PinyinIMETray.exe"])
+            .output();
     }
 
     // Remove installed files. Best effort: loaded DLLs may block deletion.

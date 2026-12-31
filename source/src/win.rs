@@ -520,7 +520,7 @@ pub fn run() {
             *DBG_LOG_PATH.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
         }
 
-        add_tray_icon(hwnd);
+        add_tray_icon(hwnd, "拼音IME - Ctrl+Alt+Shift 切换中英");
         unsafe {
             RegisterHotKey(hwnd, HOTKEY_DEBUG, (MOD_CONTROL | MOD_ALT) as u32, 0x44); // Ctrl+Alt+D
         }
@@ -557,6 +557,128 @@ pub fn run() {
 
         CloseHandle(single_mutex);
     }
+}
+
+// ---------------------------------------------------------------------------
+// tray-only companion for the TSF text service
+//
+// A TSF text service is an in-proc DLL with no process/UI of its own, so it
+// cannot own a tray icon. This tiny companion (PinyinIMETray.exe) provides the
+// tray icon + right-click menu (关于/版本, 退出) without installing any keyboard
+// hook — the actual typing is done by the registered TSF input method.
+
+pub fn run_tray_only() {
+    unsafe {
+        let mutex_name: Vec<u16> = "Local\\PinyinIME_Tray_SingleInstance\0".encode_utf16().collect();
+        let single_mutex: HANDLE = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
+        if single_mutex == 0 || GetLastError() == ERROR_ALREADY_EXISTS {
+            if single_mutex != 0 {
+                CloseHandle(single_mutex);
+            }
+            MessageBoxSimple("拼音IME 托盘已在运行：请在托盘图标上点右键。");
+            return;
+        }
+
+        let hinst: HINSTANCE = GetModuleHandleW(std::ptr::null());
+        let class_name: Vec<u16> = "PinyinIME_TrayHost\0".encode_utf16().collect();
+        let mut wc: WNDCLASSW = std::mem::zeroed();
+        wc.lpfnWndProc = Some(tray_wnd_proc);
+        wc.hInstance = hinst;
+        wc.lpszClassName = class_name.as_ptr();
+        wc.hCursor = wm::LoadCursorW(0, IDC_ARROW);
+        wc.hIcon = wm::LoadIconW(0, IDI_APPLICATION);
+        wm::RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW as u32,
+            class_name.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0 as HMENU,
+            hinst,
+            std::ptr::null(),
+        );
+        if hwnd == 0 {
+            MessageBoxSimple("托盘窗口创建失败");
+            CloseHandle(single_mutex);
+            return;
+        }
+
+        let taskbar_created: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+        TASKBAR_CREATED.store(
+            wm::RegisterWindowMessageW(taskbar_created.as_ptr()) as usize,
+            Ordering::SeqCst,
+        );
+
+        add_tray_icon(hwnd, "PinyinIME 输入法（右键：关于/退出）");
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        remove_tray_icon(hwnd);
+        CloseHandle(single_mutex);
+    }
+}
+
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match msg {
+            WM_APP_TRAY => {
+                let msg_id = lparam as u32 & 0xFFFF;
+                if msg_id == WM_RBUTTONDOWN {
+                    show_tray_only_menu(hwnd);
+                }
+                0
+            }
+            WM_COMMAND => {
+                let id = (wparam & 0xFFFF) as isize;
+                if id == MENU_ABOUT {
+                    show_about();
+                } else if id == MENU_EXIT {
+                    DestroyWindow(hwnd);
+                }
+                0
+            }
+            WM_DESTROY => {
+                wm::PostQuitMessage(0);
+                0
+            }
+            _ if msg as usize == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+                add_tray_icon(hwnd, "PinyinIME 输入法（右键：关于/退出）");
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }));
+    match result {
+        Ok(v) => v,
+        Err(_) => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn show_tray_only_menu(hwnd: HWND) {
+    let menu = CreatePopupMenu();
+    let t_about: Vec<u16> = "关于 PinyinIME（版本）…\0".encode_utf16().collect();
+    let t_exit: Vec<u16> = "退出托盘\0".encode_utf16().collect();
+    AppendMenuW(menu, 0, MENU_ABOUT as usize, t_about.as_ptr());
+    AppendMenuW(menu, 0, MENU_EXIT as usize, t_exit.as_ptr());
+    let mut pt: POINT = std::mem::zeroed();
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(menu, 0x0080 | 0x0002, pt.x, pt.y, 0, hwnd, std::ptr::null());
+    DestroyMenu(menu);
 }
 
 unsafe fn MessageBoxSimple(text: &str) {
@@ -680,7 +802,7 @@ fn load_app_icon() -> (HICON, bool) {
 // ---------------------------------------------------------------------------
 // tray
 
-unsafe fn add_tray_icon(hwnd: HWND) {
+unsafe fn add_tray_icon(hwnd: HWND, tip_text: &str) {
     if hwnd == 0 {
         eprintln!("tray: invalid window handle, cannot add icon");
         return;
@@ -695,9 +817,10 @@ unsafe fn add_tray_icon(hwnd: HWND) {
     nid.uCallbackMessage = WM_APP_TRAY;
     let (hicon, owned) = load_app_icon();
     nid.hIcon = hicon;
-    let tip: Vec<u16> = "拼音IME - Ctrl+Alt+Shift 切换中英\0".encode_utf16().collect();
-    let (a, _) = nid.szTip.split_at_mut(tip.len());
-    a.copy_from_slice(&tip);
+    let mut tip: Vec<u16> = tip_text.encode_utf16().collect();
+    tip.push(0);
+    let n = tip.len().min(nid.szTip.len());
+    nid.szTip[..n].copy_from_slice(&tip[..n]);
     // At logon / right after Explorer restarts the taskbar may not be ready;
     // retry a few times before giving up.
     let mut added = false;
@@ -929,7 +1052,7 @@ unsafe extern "system" fn wnd_proc(
         }
         _ if msg as usize == TASKBAR_CREATED.load(Ordering::Relaxed) => {
             // Explorer restarted: the old icon is gone, re-add it.
-            add_tray_icon(hwnd);
+            add_tray_icon(hwnd, "拼音IME - Ctrl+Alt+Shift 切换中英");
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

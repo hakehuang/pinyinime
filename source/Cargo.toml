@@ -12,6 +12,12 @@ edition = "2021"
 name = "PinyinIME"
 path = "src/main.rs"
 
+# Tray companion for the TSF text service: tray icon + right-click menu
+# (关于/退出), no keyboard hook. Built as its own exe.
+[[bin]]
+name = "PinyinIMETray"
+path = "src/tray_main.rs"
+
 [lib]
 name = "ime_engine"
 path = "src/engine.rs"

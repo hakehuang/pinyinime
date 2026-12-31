@@ -29,6 +29,8 @@ pub const CLASS_E_CLASSNOTAVAILABLE: HR = 0x8004_0111u32 as HR;
 pub const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
 pub const IID_IClassFactory: GUID = GUID::from_u128(0x00000001_0000_0000_c000_000000000046);
 pub const IID_ITfTextInputProcessor: GUID = GUID::from_u128(0xaa80e7f7_2021_11d2_93e0_0060b067b86e);
+pub const IID_ITfTextInputProcessorEx: GUID =
+    GUID::from_u128(0x6e4e2102_f9cd_433d_b496_303ce03a6507);
 pub const IID_ITfKeyEventSink: GUID = GUID::from_u128(0xaa80e7f5_2021_11d2_93e0_0060b067b86e);
 pub const IID_ITfEditSession: GUID = GUID::from_u128(0xaa80e803_2021_11d2_93e0_0060b067b86e);
 pub const IID_ITfThreadMgr: GUID = GUID::from_u128(0xaa80e801_2021_11d2_93e0_0060b067b86e);

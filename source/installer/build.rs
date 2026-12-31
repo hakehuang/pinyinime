@@ -32,12 +32,13 @@ fn main() {
     let repo = manifest_dir.join("../.."); // PinyinIME repo root
     let tsf = manifest_dir.join("../tsf");
 
-    let payloads: [(&str, PathBuf); 5] = [
+    let payloads: [(&str, PathBuf); 6] = [
         (
             "p_tsf.dll",
             tsf.join("target/release/PinyinImeTsf.dll"),
         ),
         ("p_ime.exe", repo.join("PinyinIME.exe")),
+        ("p_tray.exe", repo.join("source/target/release/PinyinIMETray.exe")),
         ("p_ime.ico", repo.join("PinyinIME.ico")),
         ("p_dict.bin", repo.join("dict/pinyin.bin")),
         ("p_data.bin", repo.join("data/pinyin.bin")),
