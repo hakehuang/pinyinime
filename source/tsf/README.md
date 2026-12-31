@@ -68,6 +68,10 @@ cd source\tsf
 - 支持：字母打拼音、数字选候选、空格/回车上屏第一个、`-`/`=` 翻页、退格删字母、
   `Esc` 取消、`'` 强制切分音节、自动纠错（都复用 ime_engine 的能力）
 - 候选窗：自绘的置顶小窗，跟随插入光标（`GetGUIThreadInfo`）
+- 支持沉浸式/UWP 应用：实现了 `ITfTextInputProcessorEx::ActivateEx`（配合已注册的
+  `IMMERSIVESUPPORT` 分类），任务栏搜索框等沉浸式输入框可用
+- 托盘图标/右键菜单（关于/版本、退出）由伴随程序 `PinyinIMETray.exe` 提供
+  （见 `source/src/tray_main.rs`；TSF DLL 本身没有进程，不持有托盘）
 - **不做应用内预编辑/组合**（没有 TSF composition 的虚线下划线），拼音串显示在候选窗里；
   选定后通过 `ITfInsertAtSelection::InsertTextAtSelection` 在编辑会话中插入文本
 - 中英切换：按 Windows 方式用 `Win+空格` 切到英文键盘（本版没有内置的 Shift 中英切换）
@@ -86,7 +90,7 @@ cd source\tsf
 |---|---|
 | `src/lib.rs` | crate 根：DLL 导出（`DllMain`/`DllGetClassObject`/`DllCanUnloadNow`/`DllRegisterServer`/`DllUnregisterServer`）、类工厂、全局引擎 |
 | `src/com.rs` | 手写 COM 调用层：GUID、按 `msctf.h` 的 vtable 槽位调用 TSF / 注册接口（无外部 crate） |
-| `src/service.rs` | 文本服务对象：`ITfTextInputProcessor` + `ITfKeyEventSink` + 每个上屏的 `ITfEditSession` |
+| `src/service.rs` | 文本服务对象：`ITfTextInputProcessorEx`（含 `ActivateEx`）+ `ITfKeyEventSink` + 每个上屏的 `ITfEditSession` |
 | `src/cand.rs` | 候选窗（GDI 自绘，线程局部状态） |
 | `src/reg.rs` | `DllRegisterServer` / `DllUnregisterServer` 的注册逻辑 |
 | `build.ps1` / `install.ps1` | 构建与安装/卸载脚本 |
