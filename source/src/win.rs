@@ -239,6 +239,70 @@ unsafe fn ensure_ime_english() {
     ImmReleaseContext(fg, himc);
 }
 
+/// True when the current process runs at Low integrity level — e.g. started
+/// from a sandbox / restricted shell. In that case Windows refuses
+/// Shell_NotifyIcon (no tray icon) and UIPI blocks input injection into
+/// normal (Medium-IL) apps, so the IME would appear completely dead.
+/// A normal double-click from Explorer runs at Medium integrity.
+unsafe fn is_low_integrity() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+        TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut tok: HANDLE = 0;
+    if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 || tok == 0 {
+        return false;
+    }
+    let mut len: u32 = 0;
+    GetTokenInformation(tok, TokenIntegrityLevel, std::ptr::null_mut(), 0, &mut len);
+    if len == 0 {
+        CloseHandle(tok);
+        return false;
+    }
+    let mut buf: Vec<u8> = vec![0; len as usize];
+    let ok = GetTokenInformation(
+        tok,
+        TokenIntegrityLevel,
+        buf.as_mut_ptr() as *mut std::ffi::c_void,
+        len,
+        &mut len,
+    );
+    CloseHandle(tok);
+    if ok == 0 {
+        return false;
+    }
+    let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+    let sid = label.Label.Sid;
+    if sid.is_null() {
+        return false;
+    }
+    let cnt = *GetSidSubAuthorityCount(sid) as u32;
+    if cnt == 0 {
+        return false;
+    }
+    let rid = *GetSidSubAuthority(sid, cnt - 1);
+    rid < 0x2000 // below SECURITY_MANDATORY_MEDIUM_RID => Low / untrusted
+}
+
+/// Warn and stop when launched at Low integrity (it cannot work there).
+fn abort_if_low_integrity() -> bool {
+    if unsafe { is_low_integrity() } {
+        unsafe {
+            MessageBoxSimple(
+                "PinyinIME 正以「低完整性级别 / 沙箱」运行：\n\
+                 Windows 会拒绝添加托盘图标，也无法把文字输入到普通窗口，所以看起来完全不能用。\n\n\
+                 请关闭本进程，在「资源管理器」里直接双击 PinyinIME.exe 启动\n\
+                 （不要从沙箱、受限终端或 DSH 的预览里启动）。",
+            );
+        }
+        return true;
+    }
+    false
+}
+
 // standard values not exported by windows-sys 0.52 under these names
 const MOD_ALT: u32 = 0x1;
 const MOD_CONTROL: u32 = 0x2;
@@ -431,6 +495,12 @@ fn spawn_ext_merge(base: PathBuf, ext: PathBuf, lang: String) {
 // entry
 
 pub fn run() {
+    // A Low-integrity process (started from a sandbox/restricted shell) can
+    // neither add a tray icon nor inject input into normal apps — bail out
+    // with an explanation instead of looking "dead".
+    if abort_if_low_integrity() {
+        return;
+    }
     unsafe {
         // Single instance: a session-local named mutex. A second copy would
         // install a second WH_KEYBOARD_LL hook and double-handle every key, so
@@ -572,6 +642,9 @@ pub fn run() {
 // hook — the actual typing is done by the registered TSF input method.
 
 pub fn run_tray_only() {
+    if abort_if_low_integrity() {
+        return;
+    }
     unsafe {
         let mutex_name: Vec<u16> = "Local\\PinyinIME_Tray_SingleInstance\0".encode_utf16().collect();
         let single_mutex: HANDLE = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
