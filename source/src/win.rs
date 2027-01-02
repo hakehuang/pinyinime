@@ -84,6 +84,9 @@ static DBG_HWND: AtomicUsize = AtomicUsize::new(0);
 static DBG_LOG: Mutex<String> = Mutex::new(String::new());
 static DBG_LOG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static TASKBAR_CREATED: AtomicUsize = AtomicUsize::new(0);
+// Whether the tray icon is currently registered with the shell (retried by
+// the 1s timer until it succeeds, so startup never blocks on the tray).
+static TRAY_ADDED: AtomicBool = AtomicBool::new(false);
 // Ctrl+Alt+Shift chord tracking: armed when Shift goes down while Ctrl and Alt
 // are held and no other key is pressed; toggles CN/EN when Shift is released.
 static TOGGLE_ARMED: AtomicBool = AtomicBool::new(false);
@@ -254,6 +257,7 @@ const MENU_EXIT: isize = 1002;
 const TIMER_SAVE: usize = 7;
 const TIMER_TOP: usize = 8;
 const TIMER_IME: usize = 9;
+const TRAY_TIP: &str = "拼音IME - Ctrl+Alt+Shift 切换中英";
 
 const PAGE_SIZE: usize = 9;
 const MAX_ITEMS: usize = 45;
@@ -520,7 +524,7 @@ pub fn run() {
             *DBG_LOG_PATH.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
         }
 
-        add_tray_icon(hwnd, "拼音IME - Ctrl+Alt+Shift 切换中英");
+        add_tray_icon(hwnd, TRAY_TIP);
         unsafe {
             RegisterHotKey(hwnd, HOTKEY_DEBUG, (MOD_CONTROL | MOD_ALT) as u32, 0x44); // Ctrl+Alt+D
         }
@@ -615,7 +619,14 @@ pub fn run_tray_only() {
             Ordering::SeqCst,
         );
 
-        add_tray_icon(hwnd, "PinyinIME 输入法（右键：关于/退出）");
+        // Tray-only process: retry here (no keyboard hook depends on this loop).
+        for _ in 0..10 {
+            add_tray_icon(hwnd, "PinyinIME 输入法（右键：关于/退出）");
+            if TRAY_ADDED.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
@@ -660,6 +671,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 0
             }
             _ if msg as usize == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+                TRAY_ADDED.store(false, Ordering::SeqCst);
                 add_tray_icon(hwnd, "PinyinIME 输入法（右键：关于/退出）");
                 0
             }
@@ -865,21 +877,18 @@ unsafe fn add_tray_icon(hwnd: HWND, tip_text: &str) {
     tip.push(0);
     let n = tip.len().min(nid.szTip.len());
     nid.szTip[..n].copy_from_slice(&tip[..n]);
-    // At logon / right after Explorer restarts the taskbar may not be ready;
-    // retry a few times before giving up.
-    let mut added = false;
-    for _ in 0..10 {
-        if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
-            added = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
+    // One attempt only. If the shell/tray isn't ready yet (early logon, or
+    // Explorer restarting) the caller retries: the main loop retries from the
+    // 1s timer, so IMPORTANTLY this must not sleep — blocking here would delay
+    // the message loop (and therefore the keyboard hook) by seconds.
+    let added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
     // The shell keeps its own copy; free an icon we loaded from a file.
     if owned {
         DestroyIcon(hicon);
     }
-    if !added {
+    if added {
+        TRAY_ADDED.store(true, Ordering::SeqCst);
+    } else {
         eprintln!("tray: Shell_NotifyIconW(NIM_ADD) failed");
     }
 }
@@ -889,6 +898,7 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     nid.hWnd = hwnd;
     nid.uID = ID_TRAY;
     Shell_NotifyIconW(NIM_DELETE, &nid);
+    TRAY_ADDED.store(false, Ordering::SeqCst);
 }
 
 unsafe fn show_balloon(hwnd: HWND, title: &str, text: &str) {
@@ -1083,6 +1093,11 @@ unsafe extern "system" fn wnd_proc(
                 if enabled {
                     unsafe { ensure_ime_english(); }
                 }
+                // If the tray icon could not be added at startup (shell not
+                // ready), retry once a second from the message loop.
+                if !TRAY_ADDED.load(Ordering::SeqCst) {
+                    unsafe { add_tray_icon(hwnd, TRAY_TIP); }
+                }
             }
             0
         }
@@ -1096,7 +1111,8 @@ unsafe extern "system" fn wnd_proc(
         }
         _ if msg as usize == TASKBAR_CREATED.load(Ordering::Relaxed) => {
             // Explorer restarted: the old icon is gone, re-add it.
-            add_tray_icon(hwnd, "拼音IME - Ctrl+Alt+Shift 切换中英");
+            TRAY_ADDED.store(false, Ordering::SeqCst);
+            add_tray_icon(hwnd, TRAY_TIP);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
