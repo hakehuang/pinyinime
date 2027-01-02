@@ -292,10 +292,12 @@ fn abort_if_low_integrity() -> bool {
     if unsafe { is_low_integrity() } {
         unsafe {
             MessageBoxSimple(
-                "PinyinIME 正以「低完整性级别 / 沙箱」运行：\n\
+                "PinyinIME 正以「低完整性级别」运行：\n\
                  Windows 会拒绝添加托盘图标，也无法把文字输入到普通窗口，所以看起来完全不能用。\n\n\
-                 请关闭本进程，在「资源管理器」里直接双击 PinyinIME.exe 启动\n\
-                 （不要从沙箱、受限终端或 DSH 的预览里启动）。",
+                 常见原因：exe 继承了所在目录的低完整性标签（例如本机 C:\\Apps\\dsh 被标为 Low）。\n\
+                 修复：在普通（非沙箱）PowerShell 里执行\n\
+                 icacls \"<PinyinIME所在目录>\" /setintegritylevel (OI)(CI)Medium /T\n\
+                 再重新启动 PinyinIME.exe；或改用管理员安装程序安装的副本。",
             );
         }
         return true;
